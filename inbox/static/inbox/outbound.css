@@ -43,14 +43,3 @@
   .outbound-actions button { min-height: 44px; }
   .outbound-device { flex-direction: column; }
 }
-
-@media (prefers-color-scheme:dark) {
-  .outbound-card, .outbound-device { background: #20252d; border-color: #3b434e; }
-  .outbound { color: #e7ebf0; }
-  .outbound input, .outbound textarea { background: #151a20; border-color: #56606d; color: #e7ebf0; }
-  .outbound-progress, .outbound-result { background: #28313c; }
-  .outbound-notice { background: #493923; color: #f8dfad !important; }
-  .outbound-result.good { background: #1b3d2c; color: #b8ebc9; }
-  .outbound-result.bad { background: #492c2c; color: #ffd1d1; }
-  .outbound .quiet { background: #20252d; color: #e7ebf0; border-color: #56606d; }
-}
