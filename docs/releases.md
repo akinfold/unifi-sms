@@ -123,12 +123,12 @@ If an update fails, check that `DOCKERHUB_TOKEN` has **Read, Write, Delete** per
 ## Publish a release
 
 1. Merge the release source into the default branch and wait for CI to pass. Update version references in deployment examples and documentation when preparing a new version.
-2. Open **Releases → Draft a new release**, create a tag such as `v0.2.0` at the intended commit, and write the release notes. The commit must include this workflow for automatic publication.
-3. For a preview, use a tag such as `v0.2.0-rc.1` and select **Set as a pre-release**. The suffix and GitHub prerelease setting must agree. Build metadata suffixes such as `+build.1` are not supported as Docker tags.
+2. Open **Releases → Draft a new release**, create a tag such as `v0.2.1` at the intended commit, and write the release notes. The commit must include this workflow for automatic publication.
+3. For a preview, use a tag such as `v0.2.1-rc.1` and select **Set as a pre-release**. The suffix and GitHub prerelease setting must agree. Build metadata suffixes such as `+build.1` are not supported as Docker tags.
 4. Select **Publish release**. Open **Actions → Publish release images** and wait for all jobs to pass.
 5. Check the run summary for image names, source commit, digest, and platforms. The workflow checks that both registries return the same index digest, the tested AMD64 and ARM64 image config digests, and the README description in the image index.
 
-For release `v0.2.0`, the workflow publishes `0.2.0` and `sha-FULL_COMMIT_SHA` to both registries. It updates `latest` only when GitHub identifies that release as the latest stable release. Prereleases receive their full version tag, such as `0.2.0-rc.1`, and never update `latest`. Rebuilding an older release also leaves `latest` unchanged.
+For release `v0.2.1`, the workflow publishes `0.2.1` and `sha-FULL_COMMIT_SHA` to both registries. It updates `latest` only when GitHub identifies that release as the latest stable release. Prereleases receive their full version tag, such as `0.2.1-rc.1`, and never update `latest`. Rebuilding an older release also leaves `latest` unchanged.
 
 Do not move a published release tag. Each retry builds and validates both platforms from the same source commit with its pinned base image and runtime hashes, then publishes only the archives from that run. Use a new version for source, base-image, or dependency changes.
 
@@ -145,8 +145,8 @@ Uploads to separate registries are not atomic. If one upload succeeds and the ot
 The public images are `ghcr.io/akinfold/unifi-sms` and `docker.io/akinfold/unifi-sms`. After a successful publication, replace the example version below with the run summary value. For a fork, also use the image names from that summary:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/akinfold/unifi-sms:0.2.0
-docker buildx imagetools inspect docker.io/akinfold/unifi-sms:0.2.0
+docker buildx imagetools inspect ghcr.io/akinfold/unifi-sms:0.2.1
+docker buildx imagetools inspect docker.io/akinfold/unifi-sms:0.2.1
 ```
 
 Both should list `linux/amd64` and `linux/arm64`. To check anonymous installation, pull each version from a host that is not logged in to either registry. To use Docker Hub with the existing Compose file, replace only the `image:` value with `docker.io/akinfold/unifi-sms:VERSION`; keep the data volume and application settings.
