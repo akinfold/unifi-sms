@@ -2,10 +2,11 @@
   const id = (name) => document.getElementById(name);
   const app = id('balance-app');
   const token = document.querySelector('#csrf input').value;
-  const working = new Set(['detecting', 'queued', 'requesting', 'waiting', 'activating']);
-  const stages = {carrier: 0, manual: 0, testing: 1, manual_result: 2, verified: 2, settings: 3};
+  const working = new Set(['detecting', 'identifying', 'queued', 'requesting', 'waiting', 'activating']);
+  const stages = {phone: 0, carrier: 1, testing: 2, result: 3, settings: 4};
   let data, poll, clock, pending;
-  let screen = 'loading', settingsMode = 'enable', manualBack = 'carrier';
+  let screen = 'loading', settingsMode = 'enable';
+  let editingRequest = false;
   let posting = false;
 
   const value = (name) => id(name).value.trim();
@@ -18,13 +19,14 @@
   const frequency = (hours) => hours === 1 ? 'Every hour' : 'Every ' + hours + ' hours';
 
   function show(name) {
-    if (screen === name) return;
     screen = name;
     app.querySelectorAll('[data-screen]').forEach((element) => {
       element.hidden = element.dataset.screen !== name;
     });
-    const stage = name === 'testing' && data.wizard.state === 'detecting' ? 0 :
-      name === 'testing' && data.wizard.state === 'activating' ? 3 : stages[name];
+    const wizard = data.wizard;
+    const stage = name === 'testing' ?
+      ({detecting: 0, identifying: 1, activating: 4}[wizard.state] ?? (wizard.can_test ? 2 : 0)) :
+      stages[name];
     id('balance-steps').hidden = stage === undefined || (name === 'settings' && settingsMode === 'settings');
     [...id('balance-steps').children].forEach((step, index) => {
       if (index === stage) step.setAttribute('aria-current', 'step');
@@ -90,7 +92,7 @@
 
   function renderOverview(summary) {
     const settings = summary.settings;
-    say('inactive-detail', summary.detail || 'Set up a carrier profile to check your SIM balance.');
+    say('inactive-detail', summary.detail || 'Test a balance request to start monitoring your SIM.');
     say('summary-amount', money(summary.amount, summary.currency));
     id('summary-low').hidden = !summary.low;
     say('summary-detail', [
@@ -117,64 +119,107 @@
     }
   }
 
-  function selectedCarrier() {
-    return data.carriers.find((carrier) => carrier.id === value('carrier'));
+  function transport() {
+    const method = value('transport');
+    return method === 'ussd' && id('code-reply').checked ? 'code' : method;
   }
 
-  function renderSenderField() {
-    const profiles = selectedCarrier()?.profiles || [];
-    const needsSender = profiles.some((profile) => profile.transport !== 'ussd');
-    const onlySms = needsSender && profiles.every((profile) => profile.transport !== 'ussd');
-    id('auto-sender-field').hidden = !needsSender;
-    id('auto-sender').required = onlySms;
-    say('auto-sender-help', (onlySms ? '' : 'Optional for SMS fallback. ') +
-      'Enter the number or sender name as it appears in received SMS.');
+  function updateTransport() {
+    const method = transport();
+    const sms = method === 'sms';
+    id('code-field').hidden = id('code-reply-field').hidden = sms;
+    id('destination-field').hidden = id('text-field').hidden = !sms;
+    id('sender-field').hidden = method === 'ussd';
+    id('code').required = !sms;
+    id('destination').required = sms;
   }
 
-  function renderCarriers(wizard) {
-    const select = id('carrier');
-    const matching = data.carriers.filter((carrier) => wizard.network && carrier.network.startsWith(wizard.network));
-    const suggested = matching.length === 1 ? matching[0].id : '';
-    select.replaceChildren(new Option('Select a carrier and plan', ''), ...data.carriers.map(
-      (carrier) => new Option(carrier.label, carrier.id)
-    ));
-    select.value = suggested;
-    id('auto-sender').value = '';
-    renderSenderField();
+  function fillRequest(wizard) {
+    say('carrier-number', wizard.subscriber_number);
+    say('carrier-name', wizard.carrier || 'Unknown carrier');
+    say('carrier-network', wizard.network ? 'MCC/MNC ' + wizard.network : 'MCC/MNC unavailable');
+    const ussd = wizard.routes.find((route) => route.transport !== 'sms');
+    const sms = wizard.routes.find((route) => route.transport === 'sms');
+    const guidance = ussd
+      ? 'The catalog lists USSD code ' + ussd.code + (ussd.transport === 'code' ? ' with an SMS reply.' : '.')
+      : 'The catalog has no USSD code for this carrier.';
+    const plan = sms ? ' The catalog provides an SMS request.' :
+      ussd ? ' Check that it applies to your plan.' : ' Enter the request your carrier uses for your plan.';
+    say('suggested-request', guidance + plan);
+
+    const selected = wizard.request.transport ? wizard.request : ussd || sms || {transport: 'ussd'};
+    id('transport').value = selected.transport === 'sms' ? 'sms' : 'ussd';
+    const selectedUssd = selected.transport === 'sms' ? ussd : selected;
+    const selectedSms = selected.transport === 'sms' ? selected : sms;
+    id('code').value = selectedUssd?.code || '';
+    id('code-reply').checked = selectedUssd?.transport === 'code';
+    id('destination').value = selectedSms?.destination || '';
+    id('text').value = selectedSms?.text || '';
+    id('sender').value = selected.sender || '';
+    id('currency').value = selected.currency || '';
+    updateTransport();
+  }
+
+  function editRequest() {
+    editingRequest = true;
+    showError('');
+    fillRequest(data.wizard);
+    show('carrier');
+    id('transport').focus();
   }
 
   function renderTest(wizard) {
-    const {state, attempts, total, detail, deadline} = wizard;
+    const {state, detail, deadline} = wizard;
     const failed = state === 'failed';
+    const canRetry = failed && wizard.can_test && Boolean(wizard.request.transport);
     say('test-heading', {
-      detecting: 'Identifying the SIM', activating: 'Enabling monitoring', failed: 'Could not verify the profile',
-    }[state] || 'Testing balance requests');
-    say('test-detail', detail || 'Checking the carrier profile…');
-    id('retry-setup').hidden = !failed;
-    id('test-manual').hidden = !failed || !wizard.network && !attempts.length;
+      detecting: 'Reading the SIM phone number',
+      identifying: 'Identifying the home carrier',
+      activating: 'Enabling monitoring',
+      failed: 'Balance setup paused',
+    }[state] || 'Testing balance request');
+    say('test-detail', detail);
+    id('retry-setup').hidden = !failed || canRetry;
+    id('retry-test').hidden = !canRetry;
+    id('edit-test').hidden = !canRetry;
     say('test-cancel', failed ? 'Close' : 'Cancel setup');
 
     const progress = id('progress');
-    progress.hidden = !total || state === 'activating';
-    progress.max = total || 1;
-    progress.value = attempts.filter((attempt) => !working.has(attempt.state)).length;
-    id('attempts').replaceChildren(...attempts.map((attempt) => {
-      const row = document.createElement('li');
-      const label = document.createElement('strong');
-      label.textContent = attempt.label;
-      row.append(label, document.createTextNode(' · ' + (attempt.detail || 'Sending request…')));
-      return row;
-    }));
-
+    const duration = wizard.request.timeout || 1;
+    progress.hidden = state === 'detecting' || state === 'identifying' || state === 'activating';
+    progress.max = duration;
+    if (failed) progress.value = duration;
+    else progress.removeAttribute('value');
     clearInterval(clock);
     id('countdown').hidden = !deadline;
     if (deadline) {
       const update = () => {
         const seconds = Math.max(0, Math.ceil((new Date(deadline) - Date.now()) / 1000));
+        progress.value = duration - Math.min(duration, seconds);
         say('countdown', 'Time remaining ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
       };
       update();
       clock = setInterval(update, 1000);
+    }
+  }
+
+  function renderReply(wizard, initialize) {
+    const hasAmount = wizard.amount != null;
+    say('result-detail', hasAmount ? 'Confirm that the reply came from your carrier and that the balance is correct.' :
+      'A reply arrived, but the balance could not be recognized. Adjust the currency or enter the text before the amount.');
+    id('result-balance').hidden = id('confirm-balance').hidden = !hasAmount;
+    say('result-amount', money(wizard.amount, wizard.currency));
+    say('result-reply', wizard.reply);
+    say('result-original', wizard.original_reply);
+    id('original-reply').hidden = !wizard.original_reply;
+    id('result-candidate').hidden = !wizard.candidate;
+    say('result-sender', wizard.reply_sender ? 'SMS sender · ' + wizard.reply_sender : '');
+    id('result-sender').hidden = !wizard.reply_sender;
+    if (initialize) {
+      id('original-reply').open = false;
+      id('recognize').open = !hasAmount;
+      id('recognize-currency').value = wizard.currency;
+      id('recognize-marker').value = wizard.request.marker || '';
     }
   }
 
@@ -183,58 +228,29 @@
     data = result;
     const {summary, wizard} = result;
     renderOverview(summary);
+    if (action || previous !== wizard.state) editingRequest = false;
+    if (editingRequest) return;
     if (working.has(wizard.state) || wizard.state === 'failed') {
       renderTest(wizard);
-      if (screen === 'testing' && previous !== wizard.state) screen = '';
-      if (screen !== 'manual' || previous !== wizard.state) show('testing');
-    } else {
-      clearInterval(clock);
-      if (wizard.state === 'carrier') {
-        if (previous !== 'carrier') renderCarriers(wizard);
-        say('carrier-detail', wizard.detail);
-        if (screen !== 'manual') show('carrier');
-      } else if (wizard.state === 'manual_result') {
-        say('reply', wizard.reply);
-        if (previous !== 'manual_result') {
-          id('recognize-currency').value = wizard.currency || value('currency');
-          id('recognize-marker').value = wizard.marker || value('marker');
-        }
-        if (screen !== 'manual') show('manual_result');
-      } else if (wizard.state === 'verified') {
-        say('verified-method', [wizard.profile, wizard.method].filter(Boolean).join(' · '));
-        say('verified-amount', money(wizard.amount, wizard.currency));
-        if (screen !== 'settings' && screen !== 'manual') show('verified');
-      } else if (action || screen !== 'settings') {
-        show(summary.enabled ? 'overview' : 'inactive');
-      }
+      show('testing');
+      return;
     }
-  }
-
-  function updateTransport() {
-    const sms = value('transport') === 'sms';
-    const ussd = value('transport') === 'ussd';
-    id('code-field').hidden = sms;
-    id('destination-field').hidden = id('text-field').hidden = !sms;
-    id('sender-field').hidden = ussd;
-    id('code').required = !sms;
-    id('destination').required = sms;
-    id('sender').required = !ussd;
-  }
-
-  function openManual() {
-    showError('');
-    manualBack = screen;
-    if (screen === 'carrier') {
-      const profile = selectedCarrier()?.profiles[0];
-      if (profile) {
-        id('transport').value = profile.transport;
-        for (const field of ['code', 'destination', 'text', 'currency']) id(field).value = profile[field] || '';
-        id('sender').value = value('auto-sender');
-        id('marker').value = '';
-      }
+    clearInterval(clock);
+    if (wizard.state === 'phone') {
+      if (previous !== 'phone') id('subscriber-number').value = '';
+      show('phone');
+      if (previous !== 'phone') id('subscriber-number').focus();
+    } else if (wizard.state === 'carrier') {
+      if (previous !== 'carrier') fillRequest(wizard);
+      show('carrier');
+    } else if (wizard.state === 'manual_result' || wizard.state === 'verified') {
+      renderReply(wizard, previous !== wizard.state || Boolean(action));
+      show('result');
+    } else if (wizard.state === 'confirmed') {
+      if (previous !== 'confirmed' || screen !== 'settings') openSettings('enable');
+    } else if (action || screen !== 'settings') {
+      show(summary.enabled ? 'overview' : 'inactive');
     }
-    updateTransport();
-    show('manual');
   }
 
   function updateSettingsFields() {
@@ -259,7 +275,7 @@
     say('threshold-label', 'Alert threshold (' + profile.currency + ')');
     id('threshold').value = settings.threshold ?? '';
     id('threshold').placeholder = 'Optional';
-    const defaults = profile.method === 'USSD' ? 6 : 24;
+    const defaults = enabling ? profile.default_interval_hours : (profile.method === 'USSD' ? 6 : 24);
     id('interval').options[0].textContent = frequency(defaults) + ' (method default)';
     const interval = String(settings.interval_hours ?? '');
     id('interval').value = ['', '1', '6', '24', '168'].includes(interval) ? interval : 'custom';
@@ -269,7 +285,7 @@
       const available = data.dependencies[dependency];
       checkbox.checked = Boolean(settings[field]);
       checkbox.disabled = !available && !checkbox.checked;
-      id(field).value = settings[field] || '';
+      id(field).value = settings[field] || (enabling && channel === 'sms' ? profile.subscriber_number : '');
       id(channel + '-guidance').hidden = available;
     }
     say('save-settings', enabling ? 'Enable monitoring' : 'Save settings');
@@ -281,30 +297,41 @@
   for (const button of app.querySelectorAll('[data-action]')) {
     button.addEventListener('click', () => request(button.dataset.action));
   }
-  for (const button of app.querySelectorAll('[data-manual]')) button.addEventListener('click', openManual);
-  id('carrier').addEventListener('change', () => { id('auto-sender').value = ''; renderSenderField(); });
-  id('manual-back').addEventListener('click', () => { showError(''); show(manualBack); });
-  id('transport').addEventListener('change', updateTransport);
+  id('edit-test').addEventListener('click', editRequest);
+  id('edit-result').addEventListener('click', editRequest);
+  id('retry-test').addEventListener('click', () => {
+    const {transport, code, destination, text, sender, currency, marker} = data.wizard.request;
+    request('test', {transport, code, destination, text, sender, currency, marker});
+  });
+  for (const name of ['transport', 'code-reply']) {
+    id(name).addEventListener('change', () => {
+      id('sender').value = '';
+      updateTransport();
+    });
+  }
   for (const name of ['interval', 'email-enabled', 'sms-enabled']) id(name).addEventListener('change', updateSettingsFields);
-  id('use-profile').addEventListener('click', () => openSettings('enable'));
   id('edit-settings').addEventListener('click', () => openSettings('settings'));
   id('cancel-settings').addEventListener('click', () => {
     showError('');
-    show(settingsMode === 'enable' ? 'verified' : 'overview');
+    if (settingsMode === 'enable') request('review');
+    else show('overview');
   });
   id('disable').addEventListener('click', () => {
     if (confirm('Disable SIM balance monitoring?')) request('disable');
   });
-  id('carrier-form').addEventListener('submit', (event) => {
+  id('subscriber-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    request('auto', {carrier: value('carrier'), sender: id('auto-sender-field').hidden ? '' : value('auto-sender')});
+    request('phone', {subscriber_number: value('subscriber-number')});
   });
-  id('manual-form').addEventListener('submit', (event) => {
+  id('request-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    const transport = value('transport');
-    const fields = transport === 'sms' ? {destination: value('destination'), text: value('text')} : {code: value('code')};
-    if (transport !== 'ussd') fields.sender = value('sender');
-    request('manual', {...fields, transport, currency: value('currency').toUpperCase(), marker: value('marker')});
+    const method = transport();
+    const fields = method === 'sms' ? {destination: value('destination'), text: value('text')} : {code: value('code')};
+    if (method !== 'ussd') fields.sender = value('sender');
+    const previous = data.wizard.request;
+    const sameRequest = previous.transport === method && Object.entries(fields).every(([key, field]) => previous[key] === field);
+    const marker = sameRequest ? previous.marker : '';
+    request('test', {...fields, transport: method, currency: value('currency').toUpperCase(), marker});
   });
   id('recognize-form').addEventListener('submit', (event) => {
     event.preventDefault();

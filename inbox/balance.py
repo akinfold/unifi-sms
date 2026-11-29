@@ -7,12 +7,14 @@ from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
 from django.utils import timezone
+from modem.balance import BalanceReplyTimeout
 from modem.client import ModemClient
 from modem.outbound import OutboundError, OutboundSimChanged, OutboundUnknown
 
 from .balance_alerts import deliver_alerts, smtp_config
 from .balance_profiles import (
-    carriers, catalog_profiles, manual_profile, parse_balance, validate_recognition,
+    carrier_details, network_hint, parse_balance, readable_balance_reply, recognize_amount, test_profile,
+    valid_reply_sender, validate_recognition,
 )
 from .connection import get_connection
 from .forwarding import queue_forward
@@ -23,8 +25,9 @@ from .trust import trust_lock
 from .webhooks import queue_webhook
 
 METHODS = {"ussd": "USSD", "sms": "SMS", "code": "Code + SMS"}
-WORKING = ("detecting", "queued", "requesting", "waiting", "activating")
-SETUP_OPEN = (*WORKING, "carrier", "manual_result", "verified")
+WORKING = ("detecting", "identifying", "queued", "requesting", "waiting", "activating")
+SETUP_OPEN = (*WORKING, "phone", "carrier", "manual_result", "verified", "confirmed")
+TESTABLE = ("carrier", "failed", "manual_result", "verified", "confirmed")
 OUTBOUND_TESTING = ("queued", "sending", "waiting")
 WIZARD_TTL = timedelta(minutes=30)
 OVERDUE_MARGIN = timedelta(minutes=5)
@@ -43,7 +46,7 @@ def _monitor():
 
 
 def _profile(run):
-    return run.profiles[len(run.attempts) - 1] if run.attempts else {}
+    return run.profiles[0] if run.profiles else {}
 
 
 def _interval(profile, override):
@@ -100,6 +103,8 @@ def status():
     if not identity or setup.connection_id != identity:
         setup = BalanceRun(key="setup")
     profile = _profile(setup)
+    reply = readable_balance_reply(setup.reply, profile) if setup.reply else ""
+    carrier, routes = carrier_details(setup.network)
     outbound = active_profile(identity)
     return {
         "summary": summary(monitor, identity),
@@ -107,19 +112,20 @@ def status():
             "state": setup.state,
             "detail": setup.detail,
             "network": setup.network,
-            "attempts": setup.attempts,
-            "total": len(setup.profiles),
+            "subscriber_number": setup.subscriber_number,
+            "carrier": carrier or setup.carrier_name,
+            "routes": routes,
+            "can_test": bool(setup.sim and setup.subscriber_number and timezone.now() - setup.updated_at <= WIZARD_TTL),
+            "request": profile,
             "deadline": _date(setup.deadline),
-            "reply": setup.reply,
+            "reply": reply,
+            "original_reply": setup.reply if reply != setup.reply else "",
+            "reply_sender": setup.reply_message.sender if setup.reply_message_id else "",
+            "candidate": bool(setup.reply_message_id and not profile.get("sender")),
             "amount": _amount(setup.amount),
             "currency": profile.get("currency", ""),
-            "marker": profile.get("marker", ""),
-            "method": METHODS.get(profile.get("transport"), ""),
-            "profile": profile.get("label", ""),
-            "manual": setup.manual,
-            "phase": "activation" if setup.state == "activating" else "",
+            "default_interval_hours": _interval(profile, None) if profile else None,
         },
-        "carriers": carriers(),
         "dependencies": {
             "smtp": smtp_config(monitor.email or "balance@example.test") is not None,
             "sms": bool(outbound and outbound.sim == (setup.sim or monitor.sim)),
@@ -174,7 +180,7 @@ def _form(payload, identity, sim):
 def _discard_reply(run):
     if run.reply_message_id:
         message = run.reply_message
-        if message and not message.is_balance_reply:
+        if message and not message.is_balance_reply and _profile(run).get("sender"):
             queue_forward(message)
             queue_webhook(message)
         run.reply_message = None
@@ -200,10 +206,11 @@ def _require_available(identity):
         raise ApiError("Wait for the SMS sending test to finish.", 409)
 
 
-def _start_setup(setup, profiles, *, manual):
-    run = _reset(setup, "queued", "Waiting to test the balance request.")
+def _start_setup(setup, profile):
+    run = _reset(setup, "queued", "Waiting for the modem to become available.")
     run.connection_id, run.sim, run.network = setup.connection_id, setup.sim, setup.network
-    run.profiles, run.manual = profiles, manual
+    run.carrier_name, run.subscriber_number = setup.carrier_name, setup.subscriber_number
+    run.profiles = [profile]
     run.save()
 
 
@@ -217,7 +224,7 @@ def action(name, payload):
         if _run("check").state in WORKING:
             raise ApiError("Wait for the current balance check to finish.", 409)
         if setup.connection_id != identity or setup.state not in WORKING:
-            setup = _reset(setup, "detecting", "Identifying the SIM and its home network.")
+            setup = _reset(setup, "detecting", "Reading the phone number from the SIM.")
             setup.connection_id = identity
             setup.save()
     elif name == "cancel":
@@ -262,41 +269,42 @@ def action(name, payload):
         if timezone.now() - setup.updated_at > WIZARD_TTL:
             raise ApiError("This setup expired. Start again to verify the SIM.", 409)
         try:
-            if name in ("auto", "manual") and setup.state in (
-                "carrier", "failed", "manual_result", "verified"
-            ):
+            if name == "phone" and setup.state == "phone":
+                phone = payload.get("subscriber_number")
+                if not isinstance(phone, str) or not PHONE.fullmatch(phone.strip()):
+                    raise ApiError("Enter the SIM phone number in international format, starting with +.")
+                setup.subscriber_number = phone.strip()
+                setup.state, setup.detail = "identifying", "Identifying the SIM’s home carrier."
+                setup.save()
+            elif not setup.subscriber_number:
+                raise ApiError("Enter the SIM phone number before testing a balance request.", 409)
+            elif name == "test" and setup.state in TESTABLE:
                 _require_available(identity)
-                if name == "manual":
-                    profiles = [manual_profile(payload)]
-                else:
-                    carrier = payload.get("carrier")
-                    sender = payload.get("sender", "")
-                    if not isinstance(sender, str):
-                        raise ApiError("Enter the exact sender of the carrier's balance SMS.")
-                    profiles = []
-                    for profile in catalog_profiles(carrier) if isinstance(carrier, str) else []:
-                        if profile["eligible"]:
-                            profiles.append(profile)
-                        elif sender.strip():
-                            data = {
-                                key: profile[key]
-                                for key in ("transport", "code", "destination", "text", "currency")
-                            }
-                            candidate = manual_profile({**data, "sender": sender})
-                            profiles.append({**profile, "sender": candidate["sender"]})
-                    if not profiles:
-                        raise ApiError("No automatic request is available for this carrier and plan. Use manual setup.")
-                _start_setup(setup, profiles, manual=name == "manual")
-            elif name == "recognize" and setup.manual and setup.state in ("manual_result", "verified"):
-                result = validate_recognition(payload)
-                profile = {**_profile(setup), **result}
+                if _run("check").state in WORKING:
+                    raise ApiError("Wait for the current balance check to finish.", 409)
+                _start_setup(setup, test_profile(payload, setup.network, setup.carrier_name))
+            elif name == "recognize" and setup.state in ("manual_result", "verified"):
+                profile = {**_profile(setup), **validate_recognition(payload)}
                 amount = parse_balance(setup.reply, profile)
                 if amount is None:
                     raise ApiError("Could not identify one balance amount. Check the currency and text before it.")
                 setup.profiles = [profile]
                 _verified(setup, amount, setup.reply, setup.checked_at)
                 setup.save()
-            elif name == "enable" and setup.state == "verified":
+            elif name == "confirm" and setup.state == "verified" and setup.amount is not None:
+                profile = _profile(setup)
+                if profile["transport"] != "ussd" and not profile["sender"]:
+                    message = setup.reply_message
+                    if not message or not valid_reply_sender(message.sender):
+                        raise ApiError("Test the request again with the exact sender of the carrier’s SMS.")
+                    setup.profiles = [{**profile, "sender": message.sender}]
+                    _mark_reply(message)
+                setup.state, setup.detail = "confirmed", ""
+                setup.save()
+            elif name == "review" and setup.state == "confirmed":
+                setup.state = "verified"
+                setup.save(update_fields=["state", "updated_at"])
+            elif name == "enable" and setup.state == "confirmed":
                 setup.settings = _form(payload, identity, setup.sim)
                 setup.state, setup.detail = "activating", "Verifying the SIM before enabling monitoring."
                 setup.save()
@@ -307,17 +315,20 @@ def action(name, payload):
     return status()
 
 
-def _record_attempt(run, state, detail):
-    run.attempts[-1].update(state=state, detail=detail)
+def _set_state(run, state, detail):
     run.state, run.detail = state, detail
 
 
 def _verified(run, amount, reply, checked_at):
-    _record_attempt(run, "verified", "Received a balance amount.")
+    _set_state(run, "verified", "Received a balance amount.")
     run.amount, run.reply, run.checked_at, run.deadline = amount, reply, checked_at, None
-    if run.reply_message_id:
-        run.reply_message.is_balance_reply = True
-        run.reply_message.save(update_fields=["is_balance_reply"])
+    if run.reply_message_id and _profile(run).get("sender"):
+        _mark_reply(run.reply_message)
+
+
+def _mark_reply(message):
+    message.is_balance_reply = True
+    message.save(update_fields=["is_balance_reply"])
 
 
 def _store_result(monitor, amount, checked_at):
@@ -347,12 +358,11 @@ def _store_failure(monitor, detail):
     monitor.save(update_fields=["state", "detail", "next_check_at"])
 
 
-def _fail(run, detail, *, try_next=False, suspend=False):
+def _fail(run, detail, *, suspend=False):
     run.state, run.detail, run.deadline = "failed", detail, None
-    if run.attempts:
-        _record_attempt(run, "failed", detail)
-    if try_next and len(run.attempts) < len(run.profiles):
-        run.state = "queued"
+    if suspend and run.key == "setup":
+        run.sim = run.subscriber_number = ""
+
     run.save()
     if run.key == "check":
         monitor = _monitor()
@@ -367,8 +377,10 @@ def _fail(run, detail, *, try_next=False, suspend=False):
 
 def _receive(run, reply, checked_at, message=None):
     profile = _profile(run)
-    amount = parse_balance(reply, profile)
+    amount, currency = recognize_amount(reply, profile)
     if amount is not None:
+        if not profile["currency"]:
+            run.profiles = [{**profile, "currency": currency}]
         run.reply_message = message
         _verified(run, amount, reply[:MAX_REPLY], checked_at)
         if run.key == "check":
@@ -376,14 +388,14 @@ def _receive(run, reply, checked_at, message=None):
             run.reply, run.reply_message = "", None
         run.save()
         return True
-    if run.key == "setup" and run.manual and len(reply) <= MAX_REPLY:
-        _record_attempt(run, "manual_result", "Choose the currency and text before the amount.")
-        run.reply, run.reply_message = reply, message
+    if run.key == "setup" and len(reply) <= MAX_REPLY and (message is None or profile["sender"]):
+        _set_state(run, "manual_result", "Received a reply. The balance could not be identified automatically.")
+        run.reply, run.reply_message = reply[:MAX_REPLY], message
         run.checked_at, run.deadline = checked_at, None
         run.save()
         return True
     if message is None:
-        _fail(run, "The response did not contain one recognizable balance amount.", try_next=True)
+        _fail(run, "The response did not contain one recognizable balance amount.")
     return False
 
 
@@ -407,9 +419,12 @@ def match_reply(identity, sim, message):
     ):
         return False
     sender = _profile(run).get("sender", "")
-    if not sender or sender.casefold() != message.sender.casefold():
-        return False
-    return _receive(run, message.text, now, message)
+    if sender:
+        return sender.casefold() == message.sender.casefold() and _receive(run, message.text, now, message)
+    if run.key == "setup" and valid_reply_sender(message.sender):
+        _receive(run, message.text, now, message)
+    # Keep forwarding enabled until the administrator confirms a previously unknown sender.
+    return False
 
 
 def _begin_check(monitor, identity, now):
@@ -441,29 +456,34 @@ def _activate(run, monitor):
 def _probe(run, config, client_factory):
     original_state = run.state
     request_revision = run.revision
+    number, network, carrier_name = run.subscriber_number, "", ""
     activation = original_state == "activating"
     try:
         with client_factory(**config.client_kwargs) as client:
-            sim, network = client.balance_identity()
+            if original_state == "detecting":
+                number = client.balance_subscriber_number()
+            has_number = isinstance(number, str) and bool(PHONE.fullmatch(number))
+            sim, network = client.balance_identity(include_network=has_number and not activation)
+            if sim and has_number and not activation and not carrier_details(network)[0]:
+                carrier_name = client.balance_carrier_name()
+                carrier_name = carrier_name if isinstance(carrier_name, str) else ""
     except Exception:
-        sim, network = "", ""
+        sim = ""
     with transaction.atomic():
         run = _run(run.key)
         if run.revision != request_revision or run.state != original_state:
             return
         if not sim:
             _fail(run, SESSION_FAILED)
-        elif activation and run.sim != sim:
-            _fail(run, SIM_CHANGED)
+        elif run.sim and run.sim != sim:
+            _fail(run, SIM_CHANGED, suspend=True)
         elif activation:
             _activate(run, _monitor())
         else:
-            run.sim, run.network = sim, network
-            run.state = "carrier"
-            run.detail = (
-                f"Home network prefix: {network}. Confirm the carrier and plan."
-                if network else "Select the carrier and plan for this SIM."
-            )
+            run.sim, run.network, run.carrier_name = sim, network_hint(network), carrier_name
+            run.subscriber_number = number if has_number else ""
+            run.state = "carrier" if has_number else "phone"
+            run.detail = ""
             run.save()
 
 
@@ -473,27 +493,37 @@ def _request(run, config, client_factory):
         if queued.revision != run.revision or queued.state != "queued":
             return
         run = queued
-        profile = run.profiles[len(run.attempts)]
-        run.attempts.append({"label": profile["label"], "state": "requesting", "detail": ""})
-        run.state, run.detail = "requesting", "Sending the balance request."
-        run.started_at = timezone.now()
-        if profile["transport"] == "ussd":
-            run.deadline = run.started_at + timedelta(seconds=profile["timeout"])
+        profile = _profile(run)
+        run.state, run.detail = "requesting", "Opening a modem session."
         run.save()
-    result, error, try_next, suspend = None, "", False, False
+    current_request = BalanceRun.objects.filter(pk=run.key, revision=run.revision, state="requesting")
+
+    def start_ussd():
+        now = timezone.now()
+        return current_request.update(
+            started_at=now, deadline=now + timedelta(seconds=profile["timeout"]),
+            detail="Sending the USSD request and waiting for the carrier to reply.",
+        )
+
+    result, error, suspend = None, "", False
     try:
         with client_factory(**config.client_kwargs) as client:
+            if not current_request.update(started_at=timezone.now(), detail="Sending the balance request."):
+                return
             outbound = active_profile(run.connection_id)
             result = client.request_balance(
                 profile, expected_sim=run.sim,
                 sms_profile=outbound.profile if outbound and outbound.sim == run.sim else None,
+                on_ussd_start=start_ussd,
             )
+    except BalanceReplyTimeout:
+        error = "No USSD reply arrived before the timeout."
     except OutboundSimChanged:
         error, suspend = SIM_CHANGED, True
     except OutboundUnknown:
         error = UNCONFIRMED
     except (OutboundError, ValueError) as exc:
-        error, try_next = str(exc)[:250], True
+        error = str(exc)[:250]
     except Exception:
         error = SESSION_FAILED
     with transaction.atomic():
@@ -501,11 +531,11 @@ def _request(run, config, client_factory):
         if current.revision != run.revision or current.state != "requesting":
             return
         if error:
-            _fail(current, error, try_next=try_next, suspend=suspend)
+            _fail(current, error, suspend=suspend)
         elif result is None and profile["transport"] == "ussd":
-            _fail(current, "The carrier returned no USSD balance.", try_next=True)
+            _fail(current, "The carrier returned no USSD reply.")
         elif result is None:
-            _record_attempt(current, "waiting", "Request submitted. Waiting for the carrier SMS.")
+            _set_state(current, "waiting", "Request submitted. Waiting for the carrier SMS.")
             current.deadline = timezone.now() + timedelta(seconds=profile["timeout"])
             current.save()
         else:
@@ -529,17 +559,20 @@ def _next_run(identity):
         )):
             _reset(run).save()
             continue
+        if run.key == "setup" and not run.subscriber_number and run.state not in ("detecting", "phone", "failed"):
+            _reset(run, "failed", "Start setup again to identify the SIM phone number.").save()
+            continue
         if run.state == "requesting":
             _fail(run, UNCONFIRMED)
             continue
         if run.state == "waiting":
             if run.deadline > now:
                 return
-            _fail(run, "No matching balance SMS arrived before the timeout.", try_next=True)
+            _fail(run, "No matching balance SMS arrived before the timeout.")
         if run.key == "setup" and now - run.updated_at > WIZARD_TTL:
             _reset(run, "failed", "Setup expired. Run setup again to check the current SIM.").save()
             continue
-        if run.state in ("detecting", "activating", "queued"):
+        if run.state in ("detecting", "identifying", "activating", "queued"):
             return run
         if run.key == "setup" and run.state in SETUP_OPEN:
             return
@@ -571,7 +604,7 @@ def tick(client_factory=ModemClient):
                         current = _run(run.key)
                         if current.revision == run.revision and current.state == run.state:
                             _fail(current, SESSION_FAILED)
-                elif run.state in ("detecting", "activating"):
+                elif run.state in ("detecting", "identifying", "activating"):
                     _probe(run, config, client_factory)
                 else:
                     _request(run, config, client_factory)

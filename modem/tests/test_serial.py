@@ -71,6 +71,9 @@ class SerialSessionTests(unittest.TestCase):
         submitted = []
         pdu = make_pdu(septets([72, 105]), udl=2)
         slots = {0: pdu}
+        carrier_record = (b"\x00Example Mobile" + b"\xff" * 2).hex()
+        balance_reply = "Баланс: 12.34 руб."
+        ussd = 'AT+CUSD=1,"002A0031003200330023",15'
 
         def emulate():
             pending = b""
@@ -92,9 +95,14 @@ class SerialSessionTests(unittest.TestCase):
                     responses = {
                         "AT+CCID": f"+CCID: {ICCID}",
                         "AT+CNUM": '+CNUM: "","+15550102001",145',
+                        "AT+CRSM=176,28486,0,0,17": f'+CRSM: 144,0,"{carrier_record}"',
                         "AT+CMGF?": "+CMGF: 1",
                         "AT+CMGL=4": f"+CMGL: 0,1,,15\r\n{pdu}",
                         "AT+CMGR=0": f"+CMGR: 1,,15\r\n{pdu}",
+                        "AT+CUSD?": "+CUSD: 0",
+                        "AT+CSCS?": '+CSCS: "GSM"',
+                        "AT+CSCS=?": '+CSCS: ("GSM","UCS2")',
+                        ussd: f'+CUSD: 0,"{balance_reply.encode("utf-16-be").hex()}",15',
                     }
                     if command == "AT+CMGD=0":
                         slots.pop(0)
@@ -118,15 +126,22 @@ class SerialSessionTests(unittest.TestCase):
                     patch.object(client, "_remote_script", return_value=script),
                 ):
                     with client:
-                        self.assertEqual(client.phone_numbers(), ["+15550102001"])
+                        self.assertEqual(client.balance_subscriber_number(), "+15550102001")
+                        self.assertEqual(client.balance_carrier_name(), "Example Mobile")
                         self.assertEqual(client.list_pdus(), {0: pdu})
                         self.assertEqual(client.read_pdu(0), pdu)
+                        self.assertEqual(client.request_balance(
+                            {"transport": "ussd", "code": "*123#"}, expected_sim=SIM,
+                        ), balance_reply)
                         self.assertEqual(client.send_sms("at_pdu", PHONE, "hello", expected_sim=SIM), "18")
                         client.delete(0)
                         self.assertTrue(lock.is_dir())
                 self.assertFalse(lock.exists())
                 self.assertFalse(slots)
                 self.assertEqual(submitted, [PDU])
+                ussd_index = commands.index(ussd)
+                self.assertEqual(commands[ussd_index - 1 : ussd_index + 4],
+                                 ['AT+CSCS="UCS2"', ussd, "AT+CUSD=2", "AT+CUSD=0", 'AT+CSCS="GSM"'])
                 self.assertEqual(commands[-1], "AT+CMGF=1")
                 self.assertEqual(channel.process.returncode, 0)
         finally:

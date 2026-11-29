@@ -1,7 +1,8 @@
 """Documented balance routes and conservative monetary response recognition."""
 
-from copy import deepcopy
 from decimal import Decimal, InvalidOperation
+import json
+from pathlib import Path
 import re
 
 
@@ -9,76 +10,56 @@ _CURRENCIES = {
     "EUR": ("EUR", "€"), "GBP": ("GBP", "£"), "NGN": ("NGN", "₦"),
     "USD": ("USD", "US$", "$"), "MXN": ("MXN", "MX$", "$"),
     "BRL": ("BRL", "R$"), "AUD": ("AUD", "A$", "$"),
-    "NZD": ("NZD", "NZ$", "$"), "RUB": ("RUB", "₽", "руб."),
+    "NZD": ("NZD", "NZ$", "$"), "RUB": ("RUB", "₽", "руб.", "руб", "рубль", "рубля", "рублей", "р."),
     "CAD": ("CAD", "C$", "$"), "INR": ("INR", "₹"),
     "ZAR": ("ZAR",), "JPY": ("JPY", "¥"), "CNY": ("CNY", "元"),
     "CHF": ("CHF",), "PLN": ("PLN", "zł"), "TRY": ("TRY", "₺"),
     "UAH": ("UAH", "₴"), "KZT": ("KZT", "₸"), "TWD": ("TWD", "NT$"),
+    "PHP": ("PHP", "₱"), "THB": ("THB", "฿"), "IDR": ("IDR", "Rp"), "PEN": ("PEN", "S/"),
+    "SEK": ("SEK", "kr"), "CZK": ("CZK", "Kč"), "RON": ("RON", "lei"),
+    "XAF": ("XAF", "FCFA"), "XOF": ("XOF", "FCFA"), "MYR": ("MYR", "RM"),
+    "AED": ("AED",), "SAR": ("SAR",), "KES": ("KES", "KSh"),
 }
-_CARRIERS = (
-    ("telekom-de", "Germany · Telekom Prepaid", "26201"),
-    ("vodafone-uk", "United Kingdom · Vodafone Pay as you go bundles", "23415"),
-    ("mtn-ng", "Nigeria · MTN BetaGist prepaid", "62130"),
-    ("giffgaff-uk", "United Kingdom · giffgaff Prepaid", "23410"),
-    ("att-us", "United States · AT&T Prepaid", "310410"),
-    ("telcel-mx", "Mexico · Telcel Amigo", "334020"),
-    ("claro-br", "Brazil · Claro Pré", "72405"),
-    ("telstra-au", "Australia · Telstra Pre-Paid", "50501"),
-    ("one-nz", "New Zealand · One NZ Prepay", "53001"),
-)
-# A destination does not establish the sender of the reply. Unknown SMS senders
-# keep these documented routes unavailable for unattended requests.
-_ROUTES = (
-    ("telekom-de", "prepaid-ussd", "Prepaid · direct USSD", "ussd", "*100#", "", "", "EUR",
-     "https://www.telekom.de/hilfe/mobilfunk/prepaid/guthaben-abfragen"),
-    ("vodafone-uk", "payg-bundles", "Pay as you go bundles · direct USSD", "ussd", "*#1345#", "", "", "GBP",
-     "https://www.vodafone.co.uk/sim-only/pay-as-you-go-sim/renew-bundle"),
-    ("mtn-ng", "betagist", "BetaGist prepaid · direct USSD", "ussd", "*310#", "", "", "NGN",
-     "https://www.mtn.ng/helppersonal/betagist/"),
-    ("telekom-de", "prepaid-sms", "Prepaid · SMS (reply sender required)", "sms", "", "2000", "", "EUR",
-     "https://www.telekom.de/hilfe/mobilfunk/prepaid/guthaben-abfragen"),
-    ("giffgaff-uk", "info", "Prepaid · INFO (reply sender required)", "sms", "", "85075", "INFO", "GBP",
-     "https://help.giffgaff.com/en/articles/258872-guide-to-the-usage-statement"),
-    ("att-us", "prepaid", "Prepaid · code then SMS (reply sender required)", "code", "*777#", "", "", "USD",
-     "https://www.att.com/support/article-modal/wireless/KM1048283/"),
-    ("telcel-mx", "amigo", "Amigo · SMS (reply sender required)", "sms", "", "333", "Saldo", "MXN",
-     "https://www.telcel.com/personas/amigo/consulta-tu-saldo/medios-de-consulta-saldo"),
-    ("claro-br", "pre", "Pré · SMS (reply sender required)", "sms", "", "1052", "Claro", "BRL",
-     "https://www.claro.com.br/faq/pre-pago/como-consulto-meu-saldo"),
-    ("telstra-au", "prepaid", "Pre-Paid · SMS (reply sender required)", "sms", "", "125100", "balance", "AUD",
-     "https://www.telstra.com.au/connected/mobiles/how-to-recharge-your-prepaid-service"),
-    ("one-nz", "prepay", "Prepay · SMS (reply sender required)", "sms", "", "777", "BAL", "NZD",
-     "https://one.nz/faq/one-nz-and-other-mobile-short-code-numbers"),
-)
-_BALANCE = re.compile(r"\b(?:balance|credit|guthaben|saldo|airtime|баланс|остаток)\b", re.I)
+_CATALOG = json.loads(Path(__file__).with_name("balance_catalog.json").read_text(encoding="utf-8"))
+_BALANCE = re.compile(r"\b(?:balance|credit|crédit|solde|guthaben|saldo|airtime|баланс|остаток|balans|saldosi|bakiye|beltegoed|krediet)\b", re.I)
 _NUMBER = r"[-+−]?[0-9](?:[0-9., \u00a0\u202f]*[0-9])?"
 _QUOTA = re.compile(r"^\s*(?:%|[kmgt]b\b|[kmgt]ib\b|minutes?\b|mins?\b|days?\b|hours?\b|гб\b|мб\b|мин\b)", re.I)
 
 
-def carriers():
-    """Return carrier choices; network prefixes are hints, never tariff selection."""
-    return [
-        dict(id=key, label=label, network=network, profiles=catalog_profiles(key))
-        for key, label, network in _CARRIERS
-    ]
+# Recognize the full reply shape when the modem loses Cyrillic bytes.
+_MEGAFON_DAMAGED_REPLY = re.compile(
+    r"\?{4}Ñ\? \?{10}Ñ\?: (?P<amount>[-+]?[0-9]{1,12}(?:[.,][0-9]{1,2})?) Ñ\?Ñ\?{3}\."
+)
 
 
 def network_hint(value):
-    """Return a valid MCC/MNC prefix without inferring a carrier or tariff."""
+    """Accept only five- or six-digit home network codes."""
     return value if isinstance(value, str) and re.fullmatch(r"[0-9]{5,6}", value) else ""
 
 
-def catalog_profiles(carrier):
-    """Return explicit tariff choices, including routes awaiting an exact SMS sender."""
-    result = []
-    for owner, key, label, transport, code, destination, body, currency, source in _ROUTES:
-        if owner == carrier:
-            result.append(dict(
-                id=f"{owner}:{key}", label=label, transport=transport, code=code,
-                destination=destination, text=body, sender="", currency=currency,
-                marker="", timeout=30 if transport == "ussd" else 90, eligible=transport == "ussd", source=source,
-            ))
-    return deepcopy(result)
+def carrier_details(network):
+    """Return the carrier and documented balance requests for an exact home network."""
+    carrier = _CATALOG.get(network_hint(network), {})
+    label = " · ".join((carrier["carrier"], carrier["country"])) if carrier else ""
+    profiles = []
+    for route in carrier.get("routes", []):
+        profile = manual_profile({
+            "label": label, "currency": carrier["currency"],
+            **{key: route[key] for key in ("transport", "code", "destination", "text") if key in route},
+        })
+        profiles.append({**profile, "id": route.get("id", "catalog"), "source": route["source"]})
+    return label, profiles
+
+
+def test_profile(payload, network, carrier_name=""):
+    """Validate an editable request and keep catalog metadata for exact matches."""
+    profile = manual_profile(payload)
+    label, profiles = carrier_details(network)
+    fields = ("transport", "code", "destination", "text", "currency", "marker")
+    for candidate in profiles:
+        if all(candidate[key] == profile[key] for key in fields):
+            return {**profile, "id": candidate["id"], "label": candidate["label"]}
+    return {**profile, "label": label or carrier_name or profile["label"]}
 
 
 def validate_recognition(payload):
@@ -106,11 +87,9 @@ def manual_profile(payload):
     result["label"] = result["label"] or "Manual profile"
     if len(result["label"]) > 100 or any(not c.isprintable() for c in result["label"]):
         raise ValueError("The profile label must be at most 100 printable characters.")
-    recognition = dict(payload)
-    if recognition.get("currency", "") == "":
-        recognition["currency"] = "USD"
-    result.update(validate_recognition(recognition))
-    result["currency"] = payload.get("currency", "")
+    currency = result["currency"]
+    recognition = validate_recognition({**result, "currency": currency or "USD"})
+    result["marker"] = recognition["marker"]
     result["sender"] = result["sender"].strip()
     timeout = payload.get("timeout", 30 if result["transport"] == "ussd" else 90)
     upper_timeout = 60 if result["transport"] == "ussd" else 300
@@ -134,9 +113,13 @@ def manual_profile(payload):
     if transport == "ussd":
         if result["sender"]:
             raise ValueError("Direct USSD profiles do not use an SMS sender.")
-    elif not re.fullmatch(r"[A-Za-z0-9+][A-Za-z0-9+ ._-]{0,63}", result["sender"]):
-        raise ValueError("An exact reply sender is required; patterns are not supported.")
+    elif result["sender"] and not valid_reply_sender(result["sender"]):
+        raise ValueError("Enter the exact reply sender shown in received SMS.")
     return result
+
+
+def valid_reply_sender(value):
+    return bool(re.fullmatch(r"[^\W_][\w+ ._-]{0,63}|\+[0-9]{1,15}", value))
 
 
 def _amount(raw):
@@ -165,6 +148,18 @@ def _amount(raw):
         return None
 
 
+def readable_balance_reply(text, profile):
+    if (profile.get("id") == "megafon-ru:balance"
+            and profile.get("transport") == "ussd"
+            and profile.get("code") == "*100#"
+            and profile.get("currency") == "RUB"
+            and not profile.get("marker")):
+        match = _MEGAFON_DAMAGED_REPLY.fullmatch(text)
+        if match:
+            return f"Баланс МегаФона: {match['amount']} руб."
+    return text
+
+
 def parse_balance(text, profile):
     """Return one monetary amount, or None for unrecognized or ambiguous text."""
     if not isinstance(text, str) or not 0 < len(text) <= 4096:
@@ -175,6 +170,7 @@ def parse_balance(text, profile):
         recognition = validate_recognition(profile)
     except (ValueError, AttributeError):
         return None
+    text = readable_balance_reply(text, profile)
     currency, marker = recognition["currency"], recognition["marker"]
     currency_aliases = _CURRENCIES.get(currency, (currency,))
     aliases = "(?:" + "|".join(re.escape(alias) for alias in sorted(currency_aliases, key=len, reverse=True)) + ")"
@@ -226,3 +222,19 @@ def parse_balance(text, profile):
                 and not re.search(r"\b(?:bonus|limit|renewal|price|cost|top|recharge|data)\b", gap, re.I)):
             associated = True
     return _amount(money["before"] or money["after"]) if associated else None
+
+
+def recognize_amount(reply, profile):
+    """Return the amount and its currency when the reply identifies both."""
+    currency = profile["currency"]
+    if currency:
+        return parse_balance(reply, profile), currency
+    matches = {}
+    for candidate in _CURRENCIES:
+        amount = parse_balance(reply, {**profile, "currency": candidate, "marker": ""})
+        if amount is not None:
+            matches[candidate] = amount
+    if len(matches) == 1:
+        currency, amount = matches.popitem()
+        return amount, currency
+    return None, ""
