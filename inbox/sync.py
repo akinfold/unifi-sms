@@ -148,7 +148,7 @@ def sync_once(client_factory=ModemClient):
                 sim_identity = ""
                 if device_identity and balance.waiting_for_reply(device_identity):
                     try:
-                        sim_identity, _ = client.balance_identity()
+                        sim_identity, _ = client.balance_identity(include_network=False)
                     except Exception:
                         # An unverified SIM cannot claim balance replies.
                         pass

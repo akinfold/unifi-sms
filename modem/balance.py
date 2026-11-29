@@ -3,7 +3,38 @@
 import csv
 import re
 
-from .outbound import OutboundError, _address, _user_data
+from .outbound import OutboundError, OutboundUnknown, _address, _user_data
+from .pdu import _EXT, _GSM
+
+
+class BalanceReplyTimeout(OutboundUnknown):
+    """The modem timed out before returning a USSD result."""
+
+
+def service_provider_name(record):
+    """Decode a SIM service provider name from EF_SPN."""
+    name = record[1:]
+    if name.startswith(b"\x80"):
+        octets = name[1:]
+        value = octets[:len(octets) - len(octets) % 2].decode("utf-16-be").rstrip("\uffff")
+    else:
+        value = ""
+        escaped = False
+        for octet in name.rstrip(b"\xff"):
+            if octet > 127:
+                return ""
+            if escaped:
+                if octet not in _EXT:
+                    return ""
+                value += _EXT[octet]
+                escaped = False
+            elif octet == 0x1B:
+                escaped = True
+            else:
+                value += _GSM[octet]
+        if escaped:
+            return ""
+    return value.strip() if value.isprintable() else ""
 
 
 def balance_pdu(destination, text, smsc=None):
@@ -32,7 +63,7 @@ def ussd_code(value):
     return value
 
 
-def parse_cusd(line):
+def parse_cusd(line, *, charset=None):
     """Return completed USSD text; reject menus and unsupported encodings."""
     try:
         fields = next(csv.reader([line.split(":", 1)[1]], strict=True, skipinitialspace=True))
@@ -47,12 +78,14 @@ def parse_cusd(line):
         text, dcs = fields[1], int(fields[2])
         if len(text) > 4096:
             raise ValueError
-        if dcs in (8, 72):
+        if dcs not in (0, 8, 15, 72):
+            raise ValueError
+        if dcs in (8, 72) or charset == "UCS2":
             if re.fullmatch(r"(?:[0-9A-Fa-f]{4})*", text) is None:
                 raise ValueError
             text = bytes.fromhex(text).decode("utf-16-be")
-        elif dcs not in (0, 15):
-            raise ValueError
+        if "\ufffd" in text:
+            raise OutboundError("The modem returned unreadable USSD text.")
         if any(ord(char) < 32 and char not in "\n\r\t" for char in text):
             raise ValueError
         return text or None

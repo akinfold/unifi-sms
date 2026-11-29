@@ -24,8 +24,10 @@ class BalanceEncodingTests(unittest.TestCase):
     def test_plain_and_ucs2_balance_replies(self):
         self.assertEqual(parse_cusd('+CUSD: 0,"Balance GBP 12.34, expires soon",15'),
                          "Balance GBP 12.34, expires soon")
-        text = "Balance £12.34"
-        self.assertEqual(parse_cusd(f'+CUSD: 0,"{text.encode("utf-16-be").hex()}",72'), text)
+        text = "Баланс: 12.34 руб."
+        encoded = text.encode("utf-16-be").hex()
+        self.assertEqual(parse_cusd(f'+CUSD: 0,"{encoded}",72'), text)
+        self.assertEqual(parse_cusd(f'+CUSD: 0,"{encoded}",15', charset="UCS2"), text)
         self.assertIsNone(parse_cusd("+CUSD: 2"))
         for line in ('+CUSD: 1,"Choose 1",15', '+CUSD: 4', '+CUSD: 5',
                      '+CUSD: 0,"broken",72', '+CUSD: 0,"text",245'):
@@ -43,37 +45,91 @@ class BalanceTransportTests(unittest.TestCase):
         ))
         return self.client._channel
 
-    def test_identity_only_returns_home_hint_and_fingerprint(self):
-        self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode(),
-                           b"234150000000001\r\nOK\r\n")
-        self.assertEqual(self.client.balance_identity(), (SIM, "23415"))
+    def test_identity_reads_exact_home_network_without_retaining_imsi(self):
+        for flag, network in ((b"02", "23415"), (b"F3", "234150")):
+            with self.subTest(flag=flag):
+                channel = self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode(),
+                    b'+CRSM: 144,0,"000000' + flag + b'"\r\nOK\r\n',
+                    b"234150000000001\r\nOK\r\n")
+                self.assertEqual(self.client.balance_identity(), (SIM, network))
+                self.assertEqual(channel.sent, ["+CCID\n", "+CRSM=176,28589,0,0,4\n", "+CIMI\n"])
+
+    def test_missing_or_invalid_mnc_length_leaves_home_network_unknown(self):
+        for response in (b"ERROR\r\n", b'+CRSM: 144,0,"000000"\r\nOK\r\n',
+                         b'+CRSM: 144,0,"000000FF"\r\nOK\r\n'):
+            with self.subTest(response=response):
+                channel = self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode(), response)
+                self.assertEqual(self.client.balance_identity(), (SIM, ""))
+                self.assertNotIn("+CIMI\n", channel.sent)
 
     def test_missing_imsi_does_not_prevent_sim_identity(self):
-        self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode(), b"ERROR\r\n")
+        self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode(),
+                           b'+CRSM: 144,0,"00000002"\r\nOK\r\n', b"ERROR\r\n")
         self.assertEqual(self.client.balance_identity(), (SIM, ""))
+
+    def test_fingerprint_only_skips_home_network_reads(self):
+        channel = self.setup_session(f"+CCID: {ICCID}\r\nOK\r\n".encode())
+        self.assertEqual(self.client.balance_identity(include_network=False), (SIM, ""))
+        self.assertEqual(channel.sent, ["+CCID\n"])
 
     def test_ussd_waits_for_reply_after_ok_then_cancels_and_restores(self):
         channel = self.setup_session(
             b"OK\r\n", f"+CCID: {ICCID}\r\nOK\r\n".encode(),
-            b"+CUSD: 0\r\nOK\r\n",
+            b"+CUSD: 0\r\nOK\r\n", b"ERROR\r\n",
             b'OK\r\n+CUSD: 0,"Balance GBP 12.34",15\r\n',
             b"OK\r\n", b"OK\r\n",
         )
         self.assertEqual(self.client.request_balance(
             {"transport": "ussd", "code": "*123#"}, expected_sim=SIM), "Balance GBP 12.34")
         self.assertEqual(channel.sent,
-                         ["+CUSD=?\n", "+CCID\n", "+CUSD?\n", '+CUSD=1,"*123#",15\n',
+                         ["+CUSD=?\n", "+CCID\n", "+CUSD?\n", "+CSCS?\n", '+CUSD=1,"*123#",15\n',
                           "+CUSD=2\n", "+CUSD=0\n"])
 
     def test_ussd_uncertainty_never_replays(self):
         channel = self.setup_session(
             b"OK\r\n", f"+CCID: {ICCID}\r\nOK\r\n".encode(),
-            b"+CUSD: 1\r\nOK\r\n", b"OK\r\n",
+            b"+CUSD: 1\r\nOK\r\n", b"ERROR\r\n", b"OK\r\n",
         )
         with self.assertRaises(OutboundUnknown):
             self.client.request_balance({"transport": "ussd", "code": "*123#"}, expected_sim=SIM)
         self.assertEqual(channel.sent.count('+CUSD=1,"*123#",15\n'), 1)
         self.assertEqual(channel.sent[-1], "+CUSD=2\n")
+
+    def test_ussd_preserves_utf8_even_without_charset_selection(self):
+        text = "Баланс: 12.34 руб."
+        channel = self.setup_session(
+            b"OK\r\n", f"+CCID: {ICCID}\r\nOK\r\n".encode(),
+            b"+CUSD: 1\r\nOK\r\n", b"ERROR\r\n",
+            f'OK\r\n+CUSD: 0,"{text}",15\r\n'.encode(), b"OK\r\n",
+        )
+        profile = {"transport": "ussd", "code": "*123#"}
+        self.assertEqual(self.client.request_balance(profile, expected_sim=SIM), text)
+        self.assertEqual(channel.sent.count('+CUSD=1,"*123#",15\n'), 1)
+
+    def test_ussd_prefers_utf8_and_restores_charset_after_invalid_reply(self):
+        channel = self.setup_session(
+            b"OK\r\n", f"+CCID: {ICCID}\r\nOK\r\n".encode(),
+            b"+CUSD: 1\r\nOK\r\n", b'+CSCS: "IRA"\r\nOK\r\n',
+            b'+CSCS: ("IRA","UCS2","UTF-8")\r\nOK\r\n', b"OK\r\n",
+            b'OK\r\n+CUSD: 0,"\xff 12.34",15\r\n', b"OK\r\n", b"OK\r\n",
+        )
+        profile = {"transport": "ussd", "code": "*123#"}
+        with self.assertRaisesRegex(OutboundError, "unreadable USSD"):
+            self.client.request_balance(profile, expected_sim=SIM)
+        self.assertEqual(channel.sent[-5:], [
+            "+CSCS=?\n", '+CSCS="UTF-8"\n', '+CUSD=1,"*123#",15\n', "+CUSD=2\n", '+CSCS="IRA"\n',
+        ])
+
+    def test_ussd_rejected_charset_switch_keeps_the_original_dial_format(self):
+        channel = self.setup_session(
+            b"OK\r\n", f"+CCID: {ICCID}\r\nOK\r\n".encode(),
+            b"+CUSD: 1\r\nOK\r\n", b'+CSCS: "GSM"\r\nOK\r\n',
+            b'+CSCS: ("GSM","UCS2")\r\nOK\r\n', b"ERROR\r\n",
+            b'OK\r\n+CUSD: 0,"Balance GBP 12.34",15\r\n', b"OK\r\n",
+        )
+        profile = {"transport": "ussd", "code": "*123#"}
+        self.assertEqual(self.client.request_balance(profile, expected_sim=SIM), "Balance GBP 12.34")
+        self.assertEqual(channel.sent[-3:], ['+CSCS="UCS2"\n', '+CUSD=1,"*123#",15\n', "+CUSD=2\n"])
 
     def test_sim_mismatch_prevents_every_send(self):
         for transport in ("sms", "ussd"):

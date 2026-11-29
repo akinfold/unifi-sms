@@ -8,7 +8,7 @@ import time
 from contextlib import ExitStack
 from io import StringIO
 
-from .balance import balance_pdu, parse_cusd, ussd_code
+from .balance import BalanceReplyTimeout, balance_pdu, parse_cusd, service_provider_name, ussd_code
 from .outbound import OutboundError, OutboundSimChanged, OutboundUnknown, submit_pdu
 from .qmi import open_wms
 from .ssh import SSHCommandError, command_deadline, read_command
@@ -23,6 +23,8 @@ _MAX_RESPONSE = 256 * 1024
 _HEX = re.compile(r"^[0-9A-Fa-f]+$")
 _LIST_HEADER = re.compile(r"^\+CMGL:\s*(\d+)\s*,")
 _READ_HEADER = re.compile(r"^\+CMGR:\s*")
+_CHARSET_NAME = r"[A-Z0-9][A-Z0-9_-]{0,19}"
+_UNICODE_CHARSETS = ("UTF-8", "UCS2")
 
 
 class ModemError(RuntimeError):
@@ -256,11 +258,30 @@ while IFS= read -r command; do
     fi
     case "$command" in
         '+CCID'|'+CIMI'|'+CUSD=?'|'+CUSD?'|'+CUSD=0'|'+CUSD=1'|'+CUSD=2'|'+CRSM=176,12258,0,0,10'|'+CSCA?'|'+CMGS=?') ;;
+        '+CRSM=176,28589,0,0,4'|'+CRSM=176,28486,0,0,17') ;;
+        '+CSCS?'|'+CSCS=?') ;;
+        '+CSCS="'*'"')
+            charset=${{command#???????}}
+            charset=${{charset%?}}
+            case "$charset" in ''|*[!A-Z0-9_-]*) exit 1;; esac
+            [ "${{#charset}}" -le 20 ] || exit 1 ;;
         '+CUSD=1,"'*'",15')
             code=${{command#?????????}}
             code=${{code%????}}
-            case "$code" in ''|*[!0-9*#]*) exit 1;; esac
-            [ "${{#code}}" -le 32 ] || exit 1 ;;
+            case "$code" in
+                [*#]*'#')
+                    case "$code" in *[!0-9*#]*) exit 1;; esac
+                    [ "${{#code}}" -le 32 ] || exit 1 ;;
+                002A*0023|0023*0023)
+                    [ "${{#code}}" -le 128 ] || exit 1
+                    while [ -n "$code" ]; do
+                        rest=${{code#????}}
+                        unit=${{code%"$rest"}}
+                        case "$unit" in 002A|0023|003[0-9]) ;; *) exit 1;; esac
+                        code=$rest
+                    done ;;
+                *) exit 1 ;;
+            esac ;;
         +CMGS=*)
             number=${{command#*=}}
             case "$number" in ''|*[!0-9]*) exit 1;; esac
@@ -304,7 +325,9 @@ done
             if len(self._buffer) > _MAX_RESPONSE:
                 raise ModemError("Modem response exceeds limit")
         line, self._buffer = self._buffer.split(b"\n", 1)
-        return line.decode("ascii", errors="replace").strip("\r ")
+        line = line.strip(b"\r ")
+        encoding = "utf-8" if line.startswith(b"+CUSD:") else "ascii"
+        return line.decode(encoding, errors="replace")
 
     def _request(self, command: str) -> list[str]:
         if self._channel is None:
@@ -351,6 +374,34 @@ done
             except (csv.Error, ValueError, IndexError) as exc:
                 raise ModemError("Invalid CNUM response") from exc
         return numbers
+
+    def balance_subscriber_number(self):
+        """Read an unambiguous international subscriber number, if available."""
+        try:
+            numbers = [number for number in self.phone_numbers() if re.fullmatch(r"\+[1-9][0-9]{1,14}", number)]
+        except (ModemError, TimeoutError):
+            numbers = []
+        if len(numbers) == 1:
+            return numbers[0]
+        if not numbers:
+            try:
+                with open_wms(self._ssh, self.timeout, self.device) as wms:
+                    return wms.subscriber_number()
+            except Exception:
+                pass
+        return ""
+
+    def balance_carrier_name(self):
+        """Read the optional service provider name stored on the SIM."""
+        try:
+            lines = self._request("+CRSM=176,28486,0,0,17")
+            for line in lines:
+                match = re.fullmatch(r'\+CRSM:\s*144,\s*0,\s*"([0-9A-Fa-f]{34})"', line)
+                if match:
+                    return service_provider_name(bytes.fromhex(match[1]))
+        except (ModemError, TimeoutError, ValueError):
+            pass
+        return ""
 
     def _sim_identity(self):
         try:
@@ -408,21 +459,30 @@ done
         if self._sim_identity() != expected_sim:
             raise OutboundSimChanged("The SIM has changed. Test the current SIM before sending.")
 
-    def balance_identity(self) -> tuple[str, str]:
-        """Return the SIM fingerprint and a home-network hint without retaining IMSI."""
+    def _home_network(self) -> str:
+        try:
+            # EF_AD byte 4 gives the MNC length that CIMI leaves ambiguous.
+            for line in self._request("+CRSM=176,28589,0,0,4"):
+                match = re.fullmatch(r'\+CRSM:\s*144,\s*0,\s*"([0-9A-Fa-f]{6}[0-9A-Fa-f][23])"', line)
+                if match:
+                    length = 3 + int(match[1][-1])
+                    for imsi in self._request("+CIMI"):
+                        if re.fullmatch(r"[0-9]{14,15}", imsi):
+                            return imsi[:length]
+                    break
+        except (ModemError, TimeoutError):
+            pass
+        return ""
+
+    def balance_identity(self, *, include_network=True) -> tuple[str, str]:
+        """Return the SIM fingerprint and its home network if requested and available."""
         try:
             sim = self._sim_identity()
-            try:
-                lines = self._request("+CIMI")
-            except ATRejected:
-                lines = []
-            # CIMI does not identify the MNC length; five digits are only a hint.
-            prefix = next((line[:5] for line in lines if re.fullmatch(r"[0-9]{14,15}", line)), "")
-            return sim, prefix
         except Exception:
             raise OutboundError("Could not inspect the modem and SIM.") from None
+        return sim, self._home_network() if include_network else ""
 
-    def request_balance(self, profile, *, expected_sim, sms_profile=None):
+    def request_balance(self, profile, *, expected_sim, sms_profile=None, on_ussd_start=None):
         """Send one carrier request without retrying an uncertain submission."""
         try:
             if self._channel is None or not expected_sim:
@@ -439,7 +499,10 @@ done
                     raise ValueError("Invalid USSD timeout.")
                 self._request("+CUSD=?")
                 self._check_sim(expected_sim)
-                return self._request_ussd(code, min(timeout, 60), sms_reply=transport == "code")
+                return self._request_ussd(
+                    code, min(timeout, 60), sms_reply=transport == "code",
+                    on_start=on_ussd_start if transport == "ussd" else None,
+                )
             if transport != "sms":
                 raise OutboundError("This balance profile has no modem request.")
             selected = "qmi_ims_off" if sms_profile is None else sms_profile
@@ -472,18 +535,49 @@ done
         except Exception:
             raise OutboundError("Could not prepare the modem for a balance request.") from None
 
-    def _request_ussd(self, code, timeout, *, sms_reply=False):
-        command = f'+CUSD=1,"{code}",15'
-        budget = [0]
-        deadline = time.monotonic() + timeout
+    def _ussd_charsets(self):
+        try:
+            for line in self._request("+CSCS?"):
+                match = re.fullmatch(rf'\+CSCS:\s*"({_CHARSET_NAME})"', line, re.ASCII)
+                if match:
+                    original = match[1]
+                    break
+            else:
+                return None, None
+        except ATRejected:
+            return None, None
+        if original in _UNICODE_CHARSETS:
+            return original, original
+        try:
+            supported = {
+                name for line in self._request("+CSCS=?") if line.startswith("+CSCS:")
+                for name in re.findall(rf'"({_CHARSET_NAME})"', line, re.ASCII)
+            }
+        except ATRejected:
+            supported = set()
+        return original, next((name for name in _UNICODE_CHARSETS if name in supported), original)
+
+    def _request_ussd(self, code, timeout, *, sms_reply=False, on_start=None):
         original = next((line for line in self._request("+CUSD?")
                          if re.fullmatch(r"\+CUSD:\s*[01]", line)), None)
         if original is None:
             raise OutboundError("Could not read the USSD reporting mode.")
         restore = original.rsplit(":", 1)[1].strip() == "0"
+        original_charset, charset = (None, None) if sms_reply else self._ussd_charsets()
         started = False
         accepted = False
         try:
+            if charset != original_charset:
+                try:
+                    self._request(f'+CSCS="{charset}"')
+                except ATRejected:
+                    charset = original_charset
+            wire_code = code.encode("utf-16-be").hex().upper() if charset == "UCS2" else code
+            command = f'+CUSD=1,"{wire_code}",15'
+            budget = [0]
+            if on_start and not on_start():
+                return None
+            deadline = time.monotonic() + timeout
             self._channel.settimeout(timeout)
             # A failed write may still have reached the modem. Never replay it.
             started = True
@@ -497,7 +591,7 @@ done
                 if line == "OK":
                     accepted = True
                 elif line.startswith("+CUSD:"):
-                    result = parse_cusd(line)
+                    result = parse_cusd(line, charset=charset)
                     received = True
                 elif line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
                     raise OutboundError("The modem rejected the USSD request.")
@@ -507,7 +601,15 @@ done
                     return result
         except (OutboundError, OutboundUnknown):
             raise
+        except TimeoutError:
+            if not started:
+                raise
+            if not sms_reply:
+                raise BalanceReplyTimeout("The modem did not confirm the USSD result.") from None
+            raise OutboundUnknown("The modem did not confirm the USSD result.") from None
         except Exception:
+            if not started:
+                raise
             raise OutboundUnknown("The modem did not confirm the USSD result.") from None
         finally:
             if started:
@@ -522,6 +624,11 @@ done
                         self._request("+CUSD=0")
                     except Exception:
                         pass
+            if charset != original_charset:
+                try:
+                    self._request(f'+CSCS="{original_charset}"')
+                except Exception:
+                    pass
 
     def send_sms(self, profile, phone, text, *, expected_sim):
         """Submit one message after checking the SIM while the modem lock is held."""
