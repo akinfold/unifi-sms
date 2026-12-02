@@ -97,6 +97,44 @@ class BalanceTests(TestCase):
         self.tick()
         self.factory.assert_not_called()
 
+    def test_phone_lookup_deadline_allows_manual_entry_without_a_modem_result(self):
+        now = timezone.now()
+        with patch("inbox.balance.timezone.now", return_value=now) as clock:
+            wizard = self.action("prepare")["wizard"]
+            deadline = now + timedelta(seconds=balance.SIM_LOOKUP_SECONDS)
+            self.assertEqual(wizard["deadline"], deadline.isoformat())
+            self.assertEqual(wizard["timeout_seconds"], balance.SIM_LOOKUP_SECONDS)
+
+            clock.return_value = deadline
+            wizard = self.status()["wizard"]
+            self.assertEqual(wizard["state"], "phone")
+            self.assertIsNone(wizard["deadline"])
+            self.assertIn("timed out", wizard["detail"])
+            self.reject(409, "test", transport="ussd", code="*123#")
+            self.action("phone", subscriber_number=PHONE)
+            self.tick()
+
+        self.assertEqual(self.status()["wizard"]["subscriber_number"], PHONE)
+        self.assertEqual(self.status()["wizard"]["state"], "carrier")
+        self.modem.balance_subscriber_number.assert_not_called()
+        self.modem.request_balance.assert_not_called()
+
+    def test_slow_phone_lookup_cannot_replace_the_manual_entry_step(self):
+        now = timezone.now()
+        with patch("inbox.balance.timezone.now", return_value=now) as clock:
+            self.action("prepare")
+
+            def delayed_number():
+                clock.return_value = now + timedelta(seconds=balance.SIM_LOOKUP_SECONDS + 1)
+                return PHONE
+
+            self.modem.balance_subscriber_number.side_effect = delayed_number
+            self.tick()
+            wizard = self.status()["wizard"]
+            self.assertEqual(wizard["state"], "phone")
+            self.assertEqual(wizard["subscriber_number"], "")
+            self.assertIsNone(wizard["deadline"])
+
     def test_missing_phone_requires_admin_input_before_looking_up_the_carrier(self):
         self.modem.balance_subscriber_number.return_value = ""
         self.modem.balance_identity.side_effect = [(SIM, ""), (SIM, "23430")]

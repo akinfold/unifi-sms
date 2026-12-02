@@ -29,6 +29,7 @@ WORKING = ("detecting", "identifying", "queued", "requesting", "waiting", "activ
 SETUP_OPEN = (*WORKING, "phone", "carrier", "manual_result", "verified", "confirmed")
 TESTABLE = ("carrier", "failed", "manual_result", "verified", "confirmed")
 OUTBOUND_TESTING = ("queued", "sending", "waiting")
+SIM_LOOKUP_SECONDS = 90
 WIZARD_TTL = timedelta(minutes=30)
 OVERDUE_MARGIN = timedelta(minutes=5)
 MAX_REPLY = 4096
@@ -59,6 +60,18 @@ def _amount(value):
 
 def _date(value):
     return value.isoformat() if value is not None else None
+
+
+def _expire_lookup(run, now):
+    if run.state != "detecting":
+        return False
+    if run.deadline is None:
+        run.deadline = run.updated_at + timedelta(seconds=SIM_LOOKUP_SECONDS)
+    if run.deadline > now:
+        return False
+    run.state, run.deadline = "phone", None
+    run.detail = "The phone number lookup timed out. Enter the number for the SIM in your LTE device."
+    return True
 
 
 def summary(monitor=None, identity=None):
@@ -102,6 +115,8 @@ def status():
     setup = _run()
     if not identity or setup.connection_id != identity:
         setup = BalanceRun(key="setup")
+    now = timezone.now()
+    _expire_lookup(setup, now)
     profile = _profile(setup)
     reply = readable_balance_reply(setup.reply, profile) if setup.reply else ""
     carrier, routes = carrier_details(setup.network)
@@ -115,9 +130,10 @@ def status():
             "subscriber_number": setup.subscriber_number,
             "carrier": carrier or setup.carrier_name,
             "routes": routes,
-            "can_test": bool(setup.sim and setup.subscriber_number and timezone.now() - setup.updated_at <= WIZARD_TTL),
+            "can_test": bool(setup.sim and setup.subscriber_number and now - setup.updated_at <= WIZARD_TTL),
             "request": profile,
             "deadline": _date(setup.deadline),
+            "timeout_seconds": SIM_LOOKUP_SECONDS if setup.state == "detecting" else profile.get("timeout"),
             "reply": reply,
             "original_reply": setup.reply if reply != setup.reply else "",
             "reply_sender": setup.reply_message.sender if setup.reply_message_id else "",
@@ -219,6 +235,9 @@ def action(name, payload):
     identity = connection_id()
     setup = _run()
     monitor = _monitor()
+    now = timezone.now()
+    if setup.connection_id == identity:
+        _expire_lookup(setup, now)
     if name == "prepare":
         _require_available(identity)
         if _run("check").state in WORKING:
@@ -226,6 +245,7 @@ def action(name, payload):
         if setup.connection_id != identity or setup.state not in WORKING:
             setup = _reset(setup, "detecting", "Reading the phone number from the SIM.")
             setup.connection_id = identity
+            setup.deadline = now + timedelta(seconds=SIM_LOOKUP_SECONDS)
             setup.save()
     elif name == "cancel":
         _reset(setup).save()
@@ -264,9 +284,10 @@ def action(name, payload):
                 )
             monitor.save()
     else:
-        if not identity or setup.connection_id != identity or not setup.sim:
+        entering_number = name == "phone" and setup.state == "phone"
+        if not identity or setup.connection_id != identity or not (setup.sim or entering_number):
             raise ApiError("Start balance setup for the current SIM.", 409)
-        if timezone.now() - setup.updated_at > WIZARD_TTL:
+        if now - setup.updated_at > WIZARD_TTL:
             raise ApiError("This setup expired. Start again to verify the SIM.", 409)
         try:
             if name == "phone" and setup.state == "phone":
@@ -473,7 +494,9 @@ def _probe(run, config, client_factory):
         run = _run(run.key)
         if run.revision != request_revision or run.state != original_state:
             return
-        if not sim:
+        if _expire_lookup(run, timezone.now()):
+            run.save()
+        elif not sim:
             _fail(run, SESSION_FAILED)
         elif run.sim and run.sim != sim:
             _fail(run, SIM_CHANGED, suspend=True)
@@ -483,6 +506,7 @@ def _probe(run, config, client_factory):
             run.sim, run.network, run.carrier_name = sim, network_hint(network), carrier_name
             run.subscriber_number = number if has_number else ""
             run.state = "carrier" if has_number else "phone"
+            run.deadline = None
             run.detail = ""
             run.save()
 
@@ -572,6 +596,8 @@ def _next_run(identity):
         if run.key == "setup" and now - run.updated_at > WIZARD_TTL:
             _reset(run, "failed", "Setup expired. Run setup again to check the current SIM.").save()
             continue
+        if _expire_lookup(run, now):
+            run.save()
         if run.state in ("detecting", "identifying", "activating", "queued"):
             return run
         if run.key == "setup" and run.state in SETUP_OPEN:
