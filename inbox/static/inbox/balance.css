@@ -33,6 +33,15 @@
 .balance-steps .complete { border-color: #a3c8ff; }
 .balance-steps [aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 700; }
 .balance-notice { color: #8a4a09; }
+.balance-threshold { display: grid; gap: 7px; }
+.balance-threshold-input { position: relative; }
+.balance-threshold-input input { appearance: textfield; padding-inline-end: 40px; }
+.balance-threshold-input input::-webkit-inner-spin-button { appearance: none; }
+.balance-threshold-controls { position: absolute; inset-block: 4px; inset-inline-end: 4px; display: grid; grid-template-rows: 1fr 1fr; }
+.balance-threshold-controls button { display: grid; place-items: center; width: 28px; padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--muted); }
+.balance-threshold-controls button:hover { color: var(--accent); background: var(--border); }
+.balance-threshold-controls button::before { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 2px 2px 0 0; transform: translateY(2px) rotate(-45deg); }
+.balance-threshold-controls button:last-child::before { transform: translateY(-2px) rotate(135deg); }
 .balance-channels { margin: 20px 0; border: 1px solid var(--border); border-radius: 6px; }
 .balance-channels legend { padding-inline: 5px; font-weight: 600; }
 .balance-channels .balance-grid { margin-block: 8px; }

@@ -14,7 +14,14 @@
     const element = id(name);
     if (element.textContent !== message) element.textContent = message;
   };
-  const date = (timestamp) => timestamp ? new Date(timestamp).toLocaleString() : 'Not yet';
+  const twoDigits = (number) => String(number).padStart(2, '0');
+  function date(timestamp) {
+    if (!timestamp) return 'Not yet';
+    const local = new Date(timestamp);
+    const day = [twoDigits(local.getDate()), twoDigits(local.getMonth() + 1), String(local.getFullYear()).padStart(4, '0')];
+    const time = [local.getHours(), local.getMinutes(), local.getSeconds()].map(twoDigits);
+    return day.join('.') + ' ' + time.join(':');
+  }
   const money = (amount, currency) => amount == null ? 'Not available' : [amount, currency].filter(Boolean).join(' ');
   const frequency = (hours) => hours === 1 ? 'Every hour' : 'Every ' + hours + ' hours';
 
@@ -185,8 +192,8 @@
     say('test-cancel', failed ? 'Close' : 'Cancel setup');
 
     const progress = id('progress');
-    const duration = wizard.request.timeout || 1;
-    progress.hidden = state === 'detecting' || state === 'identifying' || state === 'activating';
+    const duration = wizard.timeout_seconds || 1;
+    progress.hidden = state === 'identifying' || state === 'activating';
     progress.max = duration;
     if (failed) progress.value = duration;
     else progress.removeAttribute('value');
@@ -196,7 +203,7 @@
       const update = () => {
         const seconds = Math.max(0, Math.ceil((new Date(deadline) - Date.now()) / 1000));
         progress.value = duration - Math.min(duration, seconds);
-        say('countdown', 'Time remaining ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
+        say('countdown', 'Time remaining ' + Math.floor(seconds / 60) + ':' + twoDigits(seconds % 60));
       };
       update();
       clock = setInterval(update, 1000);
@@ -238,6 +245,7 @@
     clearInterval(clock);
     if (wizard.state === 'phone') {
       if (previous !== 'phone') id('subscriber-number').value = '';
+      say('subscriber-detail', wizard.detail || 'The modem could not read the phone number. Enter the number for the SIM in your LTE device.');
       show('phone');
       if (previous !== 'phone') id('subscriber-number').focus();
     } else if (wizard.state === 'carrier') {
@@ -285,7 +293,7 @@
       const available = data.dependencies[dependency];
       checkbox.checked = Boolean(settings[field]);
       checkbox.disabled = !available && !checkbox.checked;
-      id(field).value = settings[field] || (enabling && channel === 'sms' ? profile.subscriber_number : '');
+      id(field).value = settings[field] || '';
       id(channel + '-guidance').hidden = available;
     }
     say('save-settings', enabling ? 'Enable monitoring' : 'Save settings');
@@ -293,6 +301,25 @@
     updateSettingsFields();
     show('settings');
   }
+
+  function stepThreshold(step) {
+    const input = id('threshold');
+    const parts = /^(\d{1,12})(\.\d{1,4})?$/.exec(input.value || '0');
+    if (!parts || input.validity.badInput) return;
+    const next = Number(parts[1]) + step;
+    const maxUnits = Number(input.max.split('.')[0]);
+    if (!input.value && step < 0) input.value = input.min;
+    else if (next >= Number(input.min) && next <= maxUnits) input.value = next + (parts[2] || '');
+  }
+
+  for (const button of app.querySelectorAll('[data-threshold-step]')) {
+    button.addEventListener('click', () => stepThreshold(Number(button.dataset.thresholdStep)));
+  }
+  id('threshold').addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    stepThreshold(event.key === 'ArrowUp' ? 1 : -1);
+  });
 
   for (const button of app.querySelectorAll('[data-action]')) {
     button.addEventListener('click', () => request(button.dataset.action));

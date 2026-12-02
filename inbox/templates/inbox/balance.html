@@ -46,7 +46,7 @@
   </section>
   <section class="balance-card" data-screen="phone" hidden>
     <h2>Enter the SIM phone number</h2>
-    <p class="muted">The modem could not read the phone number. Enter the number assigned to the SIM in your LTE device.</p>
+    <p class="muted" id="subscriber-detail" role="status"></p>
     <form id="subscriber-form">
       <div class="balance-grid">
         <label>SIM phone number
@@ -90,7 +90,7 @@
     <h2 id="test-heading">Testing balance request</h2>
     <p id="test-detail" role="status"></p>
     <p id="countdown" role="timer" aria-live="off" hidden></p>
-    <progress id="progress" max="1" aria-label="Balance request progress"></progress>
+    <progress id="progress" max="1" aria-labelledby="test-heading"></progress>
     <div class="balance-actions">
       <button type="button" class="primary" data-action="prepare" id="retry-setup" hidden>Start again</button>
       <button type="button" class="primary" id="retry-test" hidden>Retry test</button>
@@ -135,7 +135,16 @@
       <div class="balance-grid">
         <label>Check frequency<select id="interval" aria-describedby="check-fee"><option value="">Method default</option><option value="1">Every hour</option><option value="6">Every 6 hours</option><option value="24">Every 24 hours</option><option value="168">Every week</option><option value="custom">Custom interval</option></select></label>
         <label id="custom-interval-field" hidden>Interval in hours<input id="custom-interval" type="number" min="1" max="168" step="1"></label>
-        <label><span id="threshold-label">Alert threshold</span><input id="threshold" type="number" min="0" max="999999999999.9999" step="0.0001" placeholder="Optional"></label>
+        <div class="balance-threshold">
+          <label for="threshold" id="threshold-label">Alert threshold</label>
+          <div class="balance-threshold-input">
+            <input id="threshold" type="number" min="0" max="999999999999.9999" step="any" placeholder="Optional">
+            <div class="balance-threshold-controls">
+              <button type="button" data-threshold-step="1" aria-label="Increase alert threshold by 1"></button>
+              <button type="button" data-threshold-step="-1" aria-label="Decrease alert threshold by 1"></button>
+            </div>
+          </div>
+        </div>
       </div>
       <fieldset class="balance-channels">
         <legend>Alert channels</legend>
@@ -147,7 +156,7 @@
           </div>
           <div>
             <label class="balance-checkbox"><input type="checkbox" id="sms-enabled"> SMS</label>
-            <label id="phone-field" hidden>Destination phone number<input id="phone" type="tel" maxlength="16" placeholder="+12025550123"></label>
+            <label id="phone-field" hidden>Destination phone number<input id="phone" type="tel" maxlength="16" autocomplete="off" placeholder="+12025550123"></label>
             <small id="sms-guidance" class="muted" hidden>Complete Send SMS setup for this SIM to use SMS alerts.</small>
           </div>
         </div>
