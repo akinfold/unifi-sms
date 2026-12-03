@@ -48,6 +48,33 @@ class SyncStatus(models.Model):
     detail = models.CharField(max_length=250, default="Waiting for the first import.")
 
 
+class LteSamplingState(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    connection_id = models.CharField(max_length=64, blank=True)
+    attempted_at = models.DateTimeField(null=True)
+    counters_at = models.DateTimeField(null=True)
+    counter_source = models.CharField(max_length=64, blank=True)
+    rx_counter = models.CharField(max_length=20, blank=True)
+    tx_counter = models.CharField(max_length=20, blank=True)
+
+
+class LteSample(models.Model):
+    observed_at = models.DateTimeField(db_index=True)
+    traffic_started_at = models.DateTimeField(null=True)
+    rx_bytes = models.PositiveBigIntegerField(null=True)
+    tx_bytes = models.PositiveBigIntegerField(null=True)
+    rsrp = models.FloatField(null=True)
+    rsrq = models.FloatField(null=True)
+    sinr = models.FloatField(null=True)
+
+
+class LteDailyTraffic(models.Model):
+    date = models.DateField(primary_key=True)
+    rx_bytes = models.PositiveBigIntegerField(default=0)
+    tx_bytes = models.PositiveBigIntegerField(default=0)
+    covered_microseconds = models.PositiveBigIntegerField(default=0)
+
+
 class DeviceInfo(models.Model):
     source = models.CharField(max_length=64, primary_key=True)
     numbers = models.JSONField(default=list)

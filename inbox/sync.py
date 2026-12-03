@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import logging
 from contextlib import contextmanager
 from datetime import timedelta
 
@@ -8,7 +9,7 @@ from django.db import transaction
 from django.utils import timezone
 from modem.client import ModemClient
 from modem.pdu import decode_pdu
-from . import balance
+from . import balance, lte_statistics
 from .connection import get_connection
 from .models import Message, Receipt, SyncStatus
 from .outbound import connection_id, match_setup_receipt
@@ -17,6 +18,9 @@ from .views import initialized
 from .forwarding import queue_forward
 from .webhooks import queue_webhook
 from .trust import trust_lock
+
+
+logger = logging.getLogger(__name__)
 
 
 def fingerprint(source, pdu):
@@ -112,6 +116,44 @@ def refresh_phone_once(client_factory=ModemClient):
                 refresh_phone(client_factory, config)
 
 
+def _import_messages(client, source, device_identity):
+    pdus = client.list_pdus()
+    sim_identity = ""
+    if device_identity and balance.waiting_for_reply(device_identity):
+        try:
+            sim_identity, _ = client.balance_identity(include_network=False)
+        except Exception:
+            # An unverified SIM cannot claim balance replies.
+            pass
+    present = [fingerprint(source, pdu) for pdu in pdus.values()]
+    Receipt.objects.filter(source=source, cleared_at__isnull=True).exclude(
+        fingerprint__in=present
+    ).update(cleared_at=timezone.now())
+    rejected = 0
+    for slot, pdu in pdus.items():
+        try:
+            receipt = archive(
+                source, slot, pdu, device_identity=device_identity,
+                sim_identity=sim_identity,
+            )
+        except ValueError:
+            rejected += 1
+            continue
+        if client.read_pdu(slot) != pdu:
+            rejected += 1
+            continue
+        client.delete(slot)
+        Receipt.objects.filter(pk=receipt.pk).update(cleared_at=timezone.now())
+    return rejected
+
+
+def _sample_statistics(client, device_identity):
+    try:
+        lte_statistics.sample_if_due(client, device_identity)
+    except Exception:
+        logger.warning("Could not save LTE statistics.")
+
+
 def sync_once(client_factory=ModemClient):
     with importer_lock() as acquired:
         if not acquired:
@@ -141,35 +183,12 @@ def sync_once(client_factory=ModemClient):
         source = hashlib.sha256(
             f"{config.host}:{config.port}:{config.device}:{config.storage}".encode()
         ).hexdigest()
-        rejected = 0
         try:
             with client_factory(**config.client_kwargs) as client:
-                pdus = client.list_pdus()
-                sim_identity = ""
-                if device_identity and balance.waiting_for_reply(device_identity):
-                    try:
-                        sim_identity, _ = client.balance_identity(include_network=False)
-                    except Exception:
-                        # An unverified SIM cannot claim balance replies.
-                        pass
-                present = [fingerprint(source, pdu) for pdu in pdus.values()]
-                Receipt.objects.filter(source=source, cleared_at__isnull=True).exclude(
-                    fingerprint__in=present
-                ).update(cleared_at=timezone.now())
-                for slot, pdu in pdus.items():
-                    try:
-                        receipt = archive(
-                            source, slot, pdu, device_identity=device_identity,
-                            sim_identity=sim_identity,
-                        )
-                    except ValueError:
-                        rejected += 1
-                        continue
-                    if client.read_pdu(slot) != pdu:
-                        rejected += 1
-                        continue
-                    client.delete(slot)
-                    Receipt.objects.filter(pk=receipt.pk).update(cleared_at=timezone.now())
+                try:
+                    rejected = _import_messages(client, source, device_identity)
+                finally:
+                    _sample_statistics(client, device_identity)
             state.state = "warning" if rejected else "ok"
             state.detail = (
                 f"{rejected} slot(s) retained because decoding or verification failed."
