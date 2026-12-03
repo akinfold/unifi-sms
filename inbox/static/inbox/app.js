@@ -3,7 +3,7 @@ const byId = (id) => document.getElementById(id);
 const token = document.querySelector("#csrf input").value;
 let phoneBusy = false, importState = "", statusTimer, statusRequestNumber = 0;
 let page = 1, pages = 1, selected = new Set(), opened = null, requestNumber = 0, detailRequestNumber = 0;
-const date = (value) => new Date(value).toLocaleString([], {dateStyle: "medium", timeStyle: "short"});
+const date = uiDates.dateTime;
 const node = (tag, className, text) => { const item = document.createElement(tag); item.className = className; if (text !== undefined) item.textContent = text; return item; };
 function showError(error) { byId("alert").textContent = error.message; byId("alert").hidden = false; }
 async function api(url, data) {
@@ -31,7 +31,7 @@ function forwardingStatus(message, enabled) {
   if (state === "sent" && forwarding.sent_at) {
     const sentAt = node("time", "forwarded-at", `Sent ${date(forwarding.sent_at)}`);
     sentAt.dateTime = forwarding.sent_at;
-    sentAt.title = new Date(forwarding.sent_at).toLocaleString();
+    sentAt.title = date(forwarding.sent_at);
     status.append(sentAt);
   }
   return status;
@@ -54,7 +54,7 @@ function webhookStatus(message, enabled) {
   if (state === "sent" && webhook.sent_at) {
     const sentAt = node("time", "webhook-sent-at", `Sent ${date(webhook.sent_at)}`);
     sentAt.dateTime = webhook.sent_at;
-    sentAt.title = new Date(webhook.sent_at).toLocaleString();
+    sentAt.title = date(webhook.sent_at);
     status.append(sentAt);
   }
   return status;
@@ -151,7 +151,7 @@ function renderPhone(data) {
     unconfigured: "Configure the LTE SSH connection to read the number.",
     error: data.numbers.length ? "Update failed. Showing the last saved number." : data.error
   })[data.state] || "Waiting for device information";
-  byId("phone-time").textContent = data.checked_at ? `Last checked ${new Date(data.checked_at).toLocaleString([], {dateStyle: "medium", timeStyle: "medium"})}` : "";
+  byId("phone-time").textContent = data.checked_at ? `Last checked ${date(data.checked_at)}` : "";
   byId("phone-status").classList.toggle("has-error", data.state === "error");
   byId("refresh-phone").disabled = phoneBusy || data.state === "unconfigured";
   byId("refresh-phone").textContent = phoneBusy ? "Updating…" : "Update from device";

@@ -4,6 +4,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
+const datesSource = readFileSync(join(__dirname, "../inbox/static/inbox/date_format.js"), "utf8");
 const source = readFileSync(join(__dirname, "../inbox/static/inbox/app.js"), "utf8");
 const appSource = source.slice(0, source.indexOf("function renderPhone"));
 
@@ -49,6 +50,7 @@ function setup(fetchImpl) {
   const context = {
     document, fetch: fetchImpl, location: { assign() {} }, URLSearchParams, Date, Object, Set, console,
   };
+  runInNewContext(datesSource, context);
   runInNewContext(`${appSource}\nglobalThis.__test = {webhookStatus, load, setOpened: value => { opened = value; }};`, context);
   return { api: context.__test, get };
 }

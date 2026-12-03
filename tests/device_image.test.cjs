@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const { setImmediate } = require("node:timers/promises");
 const { runInNewContext } = require("node:vm");
 
+const datesSource = readFileSync(join(__dirname, "../inbox/static/inbox/date_format.js"), "utf8");
 const source = readFileSync(join(__dirname, "../inbox/static/inbox/app.js"), "utf8");
 const appSource = source.slice(0, source.indexOf('byId("refresh-phone").addEventListener'));
 const catalogUrl = "https://static.ui.com/fingerprint/ui/public.json";
@@ -37,6 +38,7 @@ function setup(loadCatalog = () => json(sampleCatalog)) {
         return elements.get(id);
       },
       querySelector: () => ({value: "synthetic-csrf-token"}),
+      querySelectorAll: () => [],
     },
     Image: class extends EventTarget {
       constructor() {
@@ -56,6 +58,7 @@ function setup(loadCatalog = () => json(sampleCatalog)) {
     },
     clearTimeout() {},
   };
+  runInNewContext(datesSource, context);
   runInNewContext(appSource, context);
   return {
     fallback, images, symbol, catalogRequests,

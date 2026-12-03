@@ -29,6 +29,6 @@
       <div class="settings-actions"><button type="submit" class="primary">Save settings</button><p class="settings-help">Webhook status and sending time appear beside each SMS while forwarding is enabled and configured.</p></div>
     </form>
   </section>
-  <section class="delivery-summary"><strong>Delivery status</strong><span>{{ delivery_summary.pending }} pending</span>{% if delivery_summary.last_sent %}<span>Last sent {{ delivery_summary.last_sent|date:"Y-m-d H:i" }}</span>{% else %}<span>No webhook has been sent yet</span>{% endif %}</section>
+  <section class="delivery-summary"><strong>Delivery status</strong><span>{{ delivery_summary.pending }} pending</span>{% if delivery_summary.last_sent %}<span>Last sent <time data-local-time datetime="{{ delivery_summary.last_sent|date:'c' }}">{{ delivery_summary.last_sent|date:"d.m.Y H:i:s" }}</time></span>{% else %}<span>No webhook has been sent yet</span>{% endif %}</section>
 </main>
 {% endblock %}

@@ -1,4 +1,4 @@
-.lte, .lte-overview {
+.lte {
   --lte-down: #1c9bd9;
   --lte-up: #572394;
   --lte-signal: #00866c;
@@ -45,8 +45,8 @@
   background: var(--surface);
 }
 
-.lte-panel h2, .lte-overview h2 { margin: 0; font-size: 16px; }
-.lte-heading, .lte-history-toolbar, .lte-overview-head {
+.lte-panel h2 { margin: 0; font-size: 16px; }
+.lte-heading, .lte-history-toolbar {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -112,28 +112,22 @@
 .lte-help { margin: 12px 0; }
 .lte-history-toolbar { align-items: end; }
 .lte-dates { display: flex; flex-wrap: wrap; gap: 12px; }
-.lte-dates label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
-.lte-dates input { padding: 8px; border: 1px solid var(--border); border-radius: 5px; color: inherit; }
-.lte-totals, .lte-overview dl { display: flex; flex-wrap: wrap; gap: 40px; margin: 22px 0; }
-.lte-totals dt, .lte-overview dt { color: var(--muted); font-size: 12px; }
-.lte-totals dd, .lte-overview dd { margin: 6px 0 0; font-size: 19px; font-weight: 600; }
-.lte-overview {
-  grid-column: 1 / -1;
-  padding: 16px 0;
-  border-top: 1px solid var(--border);
-}
-.lte-overview-head { align-items: center; }
-.lte-overview-head a { color: var(--accent); font-size: 12px; }
-.lte-overview dd + dd { color: var(--muted); font-size: 11px; font-weight: 400; }
-.lte-overview dl { gap: 16px 40px; margin: 16px 0 0; }
-.lte-overview dl > div { min-width: 140px; }
+.lte-dates label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.lte-date-field { position: relative; display: flex; gap: 4px; }
+.lte-dates input[data-date] { width: 7em; padding: 8px; border: 1px solid var(--border); border-radius: 5px; color: inherit; }
+.lte-dates input[aria-invalid=true] { border-color: #ce4848; }
+.lte-native-date { position: absolute; right: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.lte-calendar.quiet { display: grid; place-items: center; padding: 0 9px; }
+.lte-calendar svg { width: 16px; height: 16px; }
+.lte-totals { display: flex; flex-wrap: wrap; gap: 40px; margin: 22px 0; }
+.lte-totals dt { color: var(--muted); font-size: 12px; }
+.lte-totals dd { margin: 6px 0 0; font-size: 19px; font-weight: 600; }
 
 @media (max-width: 760px) {
   .lte-grid { grid-template-columns: minmax(0, 1fr); }
   .lte .page-heading, .lte-heading, .lte-history-toolbar { flex-wrap: wrap; gap: 12px; }
   .lte-panel { padding: 16px; }
   .lte-dates input { font-size: 16px; }
-  .lte-overview dl { gap: 16px; }
 }
 
 @media (max-width: 440px) {

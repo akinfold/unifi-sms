@@ -13,7 +13,7 @@ from smoke_install import docker, require, wait_healthy
 ADMIN = "forwarding-smoke-admin"
 PASSWORD = "ForwardingSmoke-482!"
 SENT_AT = "2026-01-02T03:04:00+00:00"
-VISIBLE_SENT_AT = "Sent Jan 2, 2026, 3:04 AM"
+VISIBLE_SENT_AT = "Sent 02.01.2026 03:04:00"
 CASES = {
     "pending": ("pending@example.invalid", "Email pending"),
     "error": ("error@example.invalid", "Email error"),

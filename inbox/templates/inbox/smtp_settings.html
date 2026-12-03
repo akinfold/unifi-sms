@@ -57,7 +57,7 @@
       <p id="test-email-status" class="test-email-status" role="status" aria-live="polite" aria-atomic="true" hidden></p>
     </form>
   </section>
-  {% if delivery_summary %}<section class="delivery-summary"><strong>Delivery status</strong><span>{{ delivery_summary.pending }} pending</span>{% if delivery_summary.last_sent %}<span>Last sent {{ delivery_summary.last_sent|date:"Y-m-d H:i" }}</span>{% else %}<span>No email has been sent yet</span>{% endif %}{% if delivery_summary.last_error %}<span class="delivery-error">Latest delivery issue: {{ delivery_summary.last_error }}</span>{% endif %}</section>{% endif %}
+  {% if delivery_summary %}<section class="delivery-summary"><strong>Delivery status</strong><span>{{ delivery_summary.pending }} pending</span>{% if delivery_summary.last_sent %}<span>Last sent <time data-local-time datetime="{{ delivery_summary.last_sent|date:'c' }}">{{ delivery_summary.last_sent|date:"d.m.Y H:i:s" }}</time></span>{% else %}<span>No email has been sent yet</span>{% endif %}{% if delivery_summary.last_error %}<span class="delivery-error">Latest delivery issue: {{ delivery_summary.last_error }}</span>{% endif %}</section>{% endif %}
   <footer class="footer"><span>UniFi SMS · Administrator settings</span></footer>
 </main>
 {% endblock %}

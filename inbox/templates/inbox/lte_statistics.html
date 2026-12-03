@@ -14,7 +14,21 @@
     </div>
   </section>
   <section class="lte-panel" data-section="history" aria-label="Traffic history" hidden>
-    <div class="lte-history-toolbar"><div class="lte-dates"><label>From <input type="date" data-date="from" required></label><label>To <input type="date" data-date="to" required></label></div><div class="lte-select" role="group" aria-label="Group traffic by"><button type="button" data-group="day" aria-pressed="true">Days</button><button type="button" data-group="month" aria-pressed="false">Months</button></div></div><p class="muted">Dates are inclusive and use UTC.</p>
+    <div class="lte-history-toolbar">
+      <div class="lte-dates">
+        <div><label for="lte-from">From</label><div class="lte-date-field">
+          <input id="lte-from" type="text" data-date="from" placeholder="DD.MM.YYYY" autocomplete="off">
+          <input type="date" class="lte-native-date" data-calendar="from" tabindex="-1" aria-hidden="true">
+          <button type="button" class="quiet lte-calendar" data-pick="from" aria-label="Choose start date" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18"/></svg></button>
+        </div></div>
+        <div><label for="lte-to">To</label><div class="lte-date-field">
+          <input id="lte-to" type="text" data-date="to" placeholder="DD.MM.YYYY" autocomplete="off">
+          <input type="date" class="lte-native-date" data-calendar="to" tabindex="-1" aria-hidden="true">
+          <button type="button" class="quiet lte-calendar" data-pick="to" aria-label="Choose end date" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18"/></svg></button>
+        </div></div>
+      </div>
+      <div class="lte-select" role="group" aria-label="Group traffic by"><button type="button" data-group="day" aria-pressed="true">Days</button><button type="button" data-group="month" aria-pressed="false">Months</button></div>
+    </div><p class="muted">Dates are inclusive and use UTC.</p>
     <dl class="lte-totals"><div><dt><b class="lte-key down"></b> Downloaded</dt><dd data-history-download>—</dd></div><div><dt><b class="lte-key up"></b> Uploaded</dt><dd data-history-upload>—</dd></div></dl><div class="lte-plot lte-history-plot" data-plot="history"></div>
   </section>
 </main>
