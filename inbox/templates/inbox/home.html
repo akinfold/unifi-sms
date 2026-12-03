@@ -1,4 +1,4 @@
-{% extends 'inbox/base.html' %}{% load static %}{% block extra_styles %}<link rel="stylesheet" href="{% static 'inbox/lte_statistics.css' %}">{% endblock %}{% block content %}
+{% extends 'inbox/base.html' %}{% load static %}{% block content %}
 <main class="workspace">
   <section class="page-heading"><div><div class="eyebrow">MESSAGES</div><h1>Inbox <span class="count" id="count">0</span></h1><p class="muted">SMS messages archived from your LTE device.</p></div><div class="sync-card" role="status"><span class="dot" id="sync-dot"></span><div><strong id="sync-title">Connecting…</strong><small id="sync-detail">Checking importer status</small><small id="sync-time"></small></div></div></section>
   <section class="device-card" aria-label="Device information">
@@ -12,13 +12,6 @@
         <span>SIM balance</span><strong id="home-balance-amount"></strong><small id="home-balance-detail"></small>
       </a>
     </div>
-    {% if user.is_active and user.is_staff %}
-    <section class="lte-overview" aria-labelledby="lte-overview-title" data-lte-overview data-url="{% url 'lte-statistics-recent' %}">
-      <div class="lte-overview-head"><h2 id="lte-overview-title">LTE statistics</h2><a href="{% url 'lte-statistics' %}?view=history">View history ↗</a></div>
-      <dl><div><dt>Mobile data · 24h</dt><dd data-overview-total>—</dd><dd data-overview-split></dd></div><div><dt>Transfer rate · latest interval</dt><dd data-overview-rate>—</dd></div><div><dt>Signal · RSRP</dt><dd data-overview-signal>—</dd></div></dl>
-      <p class="muted" data-overview-time></p>
-    </section>
-    {% endif %}
   </section>
   <div id="alert" class="alert" role="alert" hidden></div>
   <section class="mailbox" aria-label="SMS archive">
@@ -32,4 +25,4 @@
 </main>
 <dialog id="delete-dialog"><h2>Delete selected messages?</h2><p>The selected messages will be permanently removed from this archive.</p><p class="muted">Messages awaiting device cleanup cannot be deleted yet.</p><div class="dialog-actions"><button id="cancel-delete" class="quiet">Cancel</button><button id="confirm-delete" class="danger solid">Delete messages</button></div></dialog>
 <form id="csrf" hidden>{% csrf_token %}</form>
-{% endblock %}{% block scripts %}<script src="{% static 'inbox/app.js' %}" defer></script>{% if user.is_active and user.is_staff %}<script src="{% static 'inbox/lte_statistics.js' %}" defer></script>{% endif %}{% endblock %}
+{% endblock %}{% block scripts %}<script src="{% static 'inbox/app.js' %}" defer></script>{% endblock %}

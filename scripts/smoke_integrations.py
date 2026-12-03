@@ -349,10 +349,7 @@ def _expect_status(page, base_url, sender, label, sent_at=None):
         actual = datetime.fromisoformat(row_time.get_attribute("datetime").replace("Z", "+00:00"))
         expected = datetime.fromisoformat(sent_at.replace("Z", "+00:00"))
         require(actual == expected, "Inbox webhook time did not match the saved delivery time")
-        expected_text = page.evaluate(
-            "value => `Sent ${new Date(value).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`",
-            row_time.get_attribute("datetime"),
-        )
+        expected_text = f"Sent {expected.astimezone(timezone.utc):%d.%m.%Y %H:%M:%S}"
         expect(row_time).to_have_text(expected_text)
         expect(reader_time).to_have_text(expected_text)
         require(

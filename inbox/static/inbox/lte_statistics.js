@@ -1,6 +1,6 @@
 (() => {
   const page = document.querySelector('[data-lte-page]');
-  const overview = document.querySelector('[data-lte-overview]');
+  if (!page) return;
   const formatBytes = value => {
     if (value == null || !Number.isFinite(value)) return '—';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -10,7 +10,7 @@
   };
   const formatRate = value => value == null ? '—' : `${(value / 1000000).toLocaleString(undefined, {maximumFractionDigits: 2})} Mbit/s`;
   const reading = (value, unit) => value == null ? '—' : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 1})} ${unit}`;
-  const stamp = value => value ? new Date(value).toLocaleString() : '';
+  const {dateTime, calendarDate, parseCalendarDate} = uiDates;
   const get = async url => {
     const response = await fetch(url, {headers: {'Accept': 'application/json'}});
     if (response.status === 403) { location.assign('/login/'); throw new Error('Please sign in again.'); }
@@ -22,23 +22,16 @@
     const values = points.map(p => p[key]).filter(v => v != null);
     return values.length ? values.reduce((a, b) => a + b, 0) : null;
   };
-  if (overview) {
-    get(`${overview.dataset.url}?period=24h`).then(data => {
-      const rx = sum(data.points, 'rx_bytes'), tx = sum(data.points, 'tx_bytes');
-      overview.querySelector('[data-overview-total]').textContent = rx == null || tx == null ? '—' : formatBytes(rx + tx);
-      overview.querySelector('[data-overview-split]').textContent = `↓ ${formatBytes(rx)} · ↑ ${formatBytes(tx)}`;
-      const transfer = data.latest?.transfer, signal = data.latest?.signal;
-      overview.querySelector('[data-overview-rate]').textContent = transfer ? `↓ ${formatRate(transfer.rx_bps)} · ↑ ${formatRate(transfer.tx_bps)}` : '—';
-      overview.querySelector('[data-overview-signal]').textContent = reading(signal?.rsrp, 'dBm');
-      const times = [];
-      if (transfer) times.push(`Transfer rate: ${stamp(transfer.observed_at)} (${Math.round(transfer.coverage_seconds)}s average)`);
-      if (signal) times.push(`Signal: ${stamp(signal.observed_at)}`);
-      overview.querySelector('[data-overview-time]').textContent = times.join(' · ');
-    }).catch(() => { overview.querySelector('[data-overview-time]').textContent = 'LTE statistics are unavailable.'; });
-  }
-  if (!page) return;
   const find = selector => page.querySelector(selector);
   const put = (name, value) => { find(`[data-${name}]`).textContent = value; };
+  const historyFields = ['from', 'to'].map(key => ({
+    key,
+    input: find(`[data-date="${key}"]`),
+    calendar: find(`[data-calendar="${key}"]`),
+    button: find(`[data-pick="${key}"]`),
+  }));
+  const recentDate = point => dateTime(point.start);
+  const historyDate = point => calendarDate(point.date);
   const metrics = {
     rsrp: {unit:'dBm', scale:[-120, -70], help:'More negative means weaker reception. If the reading stays low, try moving the LTE Pro closer to a window and check whether it improves.'},
     rsrq: {unit:'dB', scale:[-24, -4], help:'If RSRQ drops while RSRP stays steady, interference or a busy tower may be affecting the link. Check if the dips recur at the same time of day.'},
@@ -165,7 +158,7 @@
       const height = plotArea.clientHeight;
       if (!width || !height) return;
       const top = 14;
-      const bottom = height - 31;
+      const bottom = height - (options.withTime ? 43 : 31);
       left = 64;
       const right = width - 14;
       cellWidth = (right - left) / points.length;
@@ -184,7 +177,11 @@
       for (const index of new Set(indexes)) {
         const alignment = index === 0 ? 'start' : index === points.length - 1 ? 'end' : 'middle';
         const labelX = points.length === 1 ? left : alignment === 'start' ? left : alignment === 'end' ? right : position(index);
-        svg.append(svgNode('text', {x: labelX, y: bottom + 21, 'text-anchor': alignment}, options.date(points[index])));
+        const [date, time] = options.date(points[index]).split(' ');
+        svg.append(svgNode('text', {x: labelX, y: bottom + 21, 'text-anchor': alignment}, date));
+        if (options.withTime) {
+          svg.append(svgNode('text', {x: labelX, y: bottom + 35, 'text-anchor': alignment}, time));
+        }
       }
       if (options.bars) drawBars(svg, points, keys, position, y, cellWidth);
       else drawLines(svg, points, keys, position, y, options.signal);
@@ -205,7 +202,7 @@
       const summary = hasData ? readings.join(' · ') : 'No data';
       const covered = !options.signal && point.coverage_seconds > 0
         ? ` · ${point.coverage_seconds < 60 ? '<1' : Math.round(point.coverage_seconds / 60).toLocaleString()} min measured` : '';
-      details.textContent = `${options.detailDate(point)} · ${summary}${covered}`;
+      details.textContent = `${options.date(point)} · ${summary}${covered}`;
       details.hidden = false;
       if (!cursor) return;
       cursor.setAttribute('x1', position(selected));
@@ -252,20 +249,12 @@
       axis: value => value.toFixed(0),
       reading: value => reading(value, unit),
       date: recentDate,
-      detailDate: point => stamp(point.start),
-    });
-  }
-
-  function recentDate(point) {
-    return new Date(point.start).toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      ...(period === '24h' ? {hour: '2-digit', minute: '2-digit'} : {}),
+      withTime: recentData.period !== '30d',
     });
   }
 
   function renderRecent() {
-    const {points, latest} = recentData;
+    const {points, latest, period} = recentData;
     const rx = sum(points, 'rx_bytes');
     const tx = sum(points, 'tx_bytes');
     put('total', rx == null || tx == null ? '—' : formatBytes(rx + tx));
@@ -276,15 +265,15 @@
     for (const [key, {unit}] of Object.entries(metrics)) {
       find(`[data-reading="${key}"]`).textContent = reading(latest?.signal?.[key], unit);
     }
-    put('last-sample', latest?.signal ? `Signal reading: ${stamp(latest.signal.observed_at)}` : '');
+    put('last-sample', latest?.signal ? `Signal reading: ${dateTime(latest.signal.observed_at)}` : '');
     plot('traffic', points, {
       bars: true, label: 'Mobile data usage',
-      axis: formatBytes, reading: formatBytes, date: recentDate, detailDate: point => stamp(point.start),
+      axis: formatBytes, reading: formatBytes, date: recentDate, withTime: period !== '30d',
     });
     plot('rate', points, {
       label: 'Observed transfer rate',
       axis: value => (value / 1000000).toLocaleString(undefined, {maximumFractionDigits: 3}),
-      reading: formatRate, date: recentDate, detailDate: point => stamp(point.start),
+      reading: formatRate, date: recentDate, withTime: period !== '30d',
     });
     renderSignal();
   }
@@ -322,27 +311,38 @@
   }
 
   async function loadHistory() {
-    const from = find('[data-date="from"]');
-    const to = find('[data-date="to"]');
     const section = find('[data-section="history"]');
     const params = new URLSearchParams({group});
-    if (from.value) params.set('from', from.value);
-    if (to.value) params.set('to', to.value);
+    const values = historyFields.map(({key, input}) => {
+      const raw = input.value;
+      const iso = parseCalendarDate(raw);
+      const invalid = Boolean(raw.trim() && !iso);
+      input.setAttribute('aria-invalid', String(invalid));
+      if (iso) params.set(key, iso);
+      return {raw, invalid};
+    });
     const id = ++historyId;
+    if (values.some(value => value.invalid)) {
+      section.removeAttribute('aria-busy');
+      showError('Enter dates in DD.MM.YYYY format.');
+      return;
+    }
     section.setAttribute('aria-busy', 'true');
     try {
       const data = await get(`${page.dataset.historyUrl}?${params}`);
       if (id !== historyId) return;
       if (panel === 'history') showError();
-      from.value = data.from;
-      to.value = data.to;
-      from.min = to.min = data.min_date;
-      from.max = to.max = data.max_date;
+      historyFields.forEach(({key, input, calendar}, index) => {
+        if (input.value === values[index].raw) input.value = calendarDate(data[key]);
+        calendar.value = parseCalendarDate(input.value);
+        calendar.min = data.min_date;
+        calendar.max = data.max_date;
+      });
       put('history-download', formatBytes(data.totals.rx_bytes));
       put('history-upload', formatBytes(data.totals.tx_bytes));
       plot('history', historyPoints(data, group === 'month'), {
         bars: true, label: 'Traffic history by date in UTC',
-        axis: formatBytes, reading: formatBytes, date: point => point.date, detailDate: point => point.date,
+        axis: formatBytes, reading: formatBytes, date: historyDate,
       });
     } catch (error) {
       if (id === historyId && panel === 'history') showError(error.message);
@@ -382,7 +382,24 @@
       loadHistory();
     }
   });
-  for (const input of page.querySelectorAll('[data-date]')) input.addEventListener('change', loadHistory);
+  for (const {input, calendar, button} of historyFields) {
+    input.addEventListener('change', loadHistory);
+    input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); });
+    if (calendar.type !== 'date' || typeof calendar.showPicker !== 'function') continue;
+    button.hidden = false;
+    button.addEventListener('click', () => {
+      calendar.value = parseCalendarDate(input.value);
+      try {
+        calendar.showPicker();
+      } catch {
+        input.focus();
+      }
+    });
+    calendar.addEventListener('change', () => {
+      input.value = calendarDate(calendar.value);
+      loadHistory();
+    });
+  }
   renderSignal();
   showPanel(new URLSearchParams(location.search).get('view') === 'history' ? 'history' : 'recent');
 })();

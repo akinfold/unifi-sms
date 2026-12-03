@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 
 from smoke_install import docker, require
 from smoke_integrations import _capture_failure, _expect_auth_error, _verify_rest, check_mcp
@@ -283,13 +283,10 @@ def expect_delivery(page, base_url, state, label):
             expect(timestamp).to_have_count(1 if sent_at else 0)
             if sent_at:
                 expect(timestamp).to_be_visible()
-                require(datetime.fromisoformat(timestamp.get_attribute("datetime").replace("Z", "+00:00"))
-                        == datetime.fromisoformat(sent_at), "UI sending time differs from the saved delivery")
-                expected = page.evaluate(
-                    "value => `Sent ${new Date(value).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`",
-                    sent_at,
-                )
-                expect(timestamp).to_have_text(expected)
+                expected = datetime.fromisoformat(sent_at)
+                actual = datetime.fromisoformat(timestamp.get_attribute("datetime").replace("Z", "+00:00"))
+                require(actual == expected, "UI sending time differs from the saved delivery")
+                expect(timestamp).to_have_text(f"Sent {expected.astimezone(timezone.utc):%d.%m.%Y %H:%M:%S}")
 
 
 def verify_cycle(container, base_url, credentials, timeout, artifacts_dir):

@@ -14,14 +14,7 @@
     const element = id(name);
     if (element.textContent !== message) element.textContent = message;
   };
-  const twoDigits = (number) => String(number).padStart(2, '0');
-  function date(timestamp) {
-    if (!timestamp) return 'Not yet';
-    const local = new Date(timestamp);
-    const day = [twoDigits(local.getDate()), twoDigits(local.getMonth() + 1), String(local.getFullYear()).padStart(4, '0')];
-    const time = [local.getHours(), local.getMinutes(), local.getSeconds()].map(twoDigits);
-    return day.join('.') + ' ' + time.join(':');
-  }
+  const date = timestamp => uiDates.dateTime(timestamp) || 'Not yet';
   const money = (amount, currency) => amount == null ? 'Not available' : [amount, currency].filter(Boolean).join(' ');
   const frequency = (hours) => hours === 1 ? 'Every hour' : 'Every ' + hours + ' hours';
 
