@@ -31,8 +31,17 @@
 .device-balance strong { color: var(--accent); }
 .device-balance.low small { color: #8a4a09; }
 .device-balance:hover strong { text-decoration: underline; }
+.nav-item > span {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  line-height: 1.15;
+  text-align: center;
+}
+@media (max-width: 760px) {
+  .nav-item > span { min-block-size: 2.3em; }
+}
 @media (max-width: 440px) {
   .sidebar { gap: 4px; padding-inline: 8px; }
-  .nav-item { flex: 1 1 0; min-width: 0; flex-direction: column; gap: 3px; padding: 3px 4px; font-size: 11px; line-height: 1.15; text-align: center; }
+  .nav-item { flex: 1 1 0; min-width: 0; flex-direction: column; gap: 3px; padding: 3px 4px; font-size: 11px; border-bottom: 2px solid transparent; }
   .nav-item svg { flex-shrink: 0; width: 15px; height: 15px; }
 }
