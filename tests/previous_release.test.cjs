@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {previousRelease} = require('../.github/scripts/previous-release.cjs');
+const {previousRelease, resolveTargetTag} = require('../.github/scripts/previous-release.cjs');
 
 const published = (tag_name, overrides = {}) => ({
   tag_name, draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z', ...overrides,
@@ -10,6 +10,24 @@ test('ordinary CI selects the highest stable version regardless of release order
   assert.equal(previousRelease([
     published('v0.9.0'), published('v0.10.0'), published('v0.2.0'),
   ]).tag_name, 'v0.10.0');
+});
+
+test('tag-push CI never upgrades from the release being validated', () => {
+  const releases = [published('v0.3.2'), published('v0.3.1')];
+  const target = resolveTargetTag(undefined, 'v0.3.2');
+  assert.equal(previousRelease(releases, target).tag_name, 'v0.3.1');
+});
+
+test('an explicit release target takes priority over a pushed tag', () => {
+  assert.equal(resolveTargetTag('v0.3.1', 'v0.3.2'), 'v0.3.1');
+  assert.throws(() => previousRelease([], resolveTargetTag('invalid', 'v0.3.2')), /Invalid target/);
+});
+
+test('non-release tags keep the default CI behavior; release prereleases bound the upgrade source', () => {
+  assert.equal(resolveTargetTag(), '');
+  assert.equal(resolveTargetTag('', 'snapshot'), '');
+  assert.equal(resolveTargetTag('', 'v0.3.2-01'), '');
+  assert.equal(resolveTargetTag('', 'v0.3.2-rc.1'), 'v0.3.2-rc.1');
 });
 
 test('rebuilding an older release excludes that release and newer versions', () => {
