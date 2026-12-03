@@ -28,6 +28,14 @@ Select **Update from device** to refresh the model and SIM number, for example a
 
 If a check fails, the inbox keeps the last saved number and labels it as outdated. A successful empty response clears the previous number. Changing the configured device address or SSH port uses a separate cached result. Reading the number does not change the number stored on the SIM. Model checks run independently of SIM number checks. If the model cannot be read, the inbox keeps its saved value and shows that the update failed.
 
+## LTE statistics
+
+Open **LTE statistics** to view mobile data, transfer rates, and signal quality for the last 24 hours, 7 days, or 30 days. The worker samples the modem while it polls for SMS. Transfer rates show observed traffic and do not run a speed test. Select RSRP, RSRQ, or SINR to see how reception, signal quality, or interference changed. Hover over the chart or focus it and use the arrow keys to inspect an interval.
+
+In **Traffic history**, select an inclusive UTC date range and group the data by day or month. The download and upload totals include measured intervals within the selected dates. Missing measurements appear as gaps. History starts when the worker collects its first valid counter interval.
+
+The application keeps recent samples for 30 days and daily totals for up to 10 calendar years. Upgrading preserves the SMS archive and starts collecting new statistics. No prior traffic records are estimated.
+
 ## SIM balance
 
 Open **SIM balance → Set up monitoring** and confirm your carrier and plan. A network prefix from the SIM can suggest an operator. For an unlisted plan, choose **Set up manually** and enter the balance request published by your carrier. You can test direct USSD, an SMS request, or a service code that returns a balance by SMS. For the SMS methods, enter the reply sender exactly as it appears in received messages. Availability depends on the plan, network, and modem. Carrier request charges may apply.

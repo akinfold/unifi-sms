@@ -33,6 +33,6 @@
 .device-balance:hover strong { text-decoration: underline; }
 @media (max-width: 440px) {
   .sidebar { gap: 4px; padding-inline: 8px; }
-  .nav-item { flex: 1 1 0; gap: 4px; font-size: 11px; justify-content: center; text-align: center; }
+  .nav-item { flex: 1 1 0; min-width: 0; flex-direction: column; gap: 3px; padding: 3px 4px; font-size: 11px; line-height: 1.15; text-align: center; }
   .nav-item svg { flex-shrink: 0; width: 15px; height: 15px; }
 }

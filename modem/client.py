@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from io import StringIO
 
 from .balance import BalanceReplyTimeout, balance_pdu, parse_cusd, service_provider_name, ussd_code
+from .lte_statistics import TRAFFIC_COMMAND, parse_traffic_counters, parse_signal_quality
 from .outbound import OutboundError, OutboundSimChanged, OutboundUnknown, submit_pdu
 from .qmi import open_wms
 from .ssh import SSHCommandError, command_deadline, read_command
@@ -260,6 +261,7 @@ while IFS= read -r command; do
         '+CCID'|'+CIMI'|'+CUSD=?'|'+CUSD?'|'+CUSD=0'|'+CUSD=1'|'+CUSD=2'|'+CRSM=176,12258,0,0,10'|'+CSCA?'|'+CMGS=?') ;;
         '+CRSM=176,28589,0,0,4'|'+CRSM=176,28486,0,0,17') ;;
         '+CSCS?'|'+CSCS=?') ;;
+        '!GSTATUS?') ;;
         '+CSCS="'*'"')
             charset=${{command#???????}}
             charset=${{charset%?}}
@@ -705,6 +707,21 @@ done
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}", model) is None:
             raise ModemError("Invalid device model")
         return model
+
+    def traffic_counters(self) -> tuple[str, int, int] | None:
+        if self._ssh is None:
+            raise ModemError("Modem session is closed")
+        try:
+            raw = read_command(self._ssh, TRAFFIC_COMMAND, timeout=min(self.timeout, 5))
+        except SSHCommandError:
+            return None
+        return parse_traffic_counters(raw)
+
+    def signal_quality(self) -> dict[str, float]:
+        try:
+            return parse_signal_quality(self._request("!GSTATUS?"))
+        except ATRejected:
+            return {}
 
     def list_pdus(self) -> dict[int, str]:
         """Return every stored PDU, keyed by its modem slot."""

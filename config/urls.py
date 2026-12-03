@@ -1,11 +1,15 @@
 from django.urls import path
 from django.contrib.auth.views import LogoutView
 from inbox import (
-    api_views, balance_views, connection_views, integration_views, mcp_views, outbound_views, smtp_views, views,
+    api_views, balance_views, connection_views, integration_views, lte_statistics_views,
+    mcp_views, outbound_views, smtp_views, views,
 )
 
 urlpatterns = [
     path("", views.home, name="home"),
+    path("statistics/", lte_statistics_views.page, name="lte-statistics"),
+    path("statistics/recent/", lte_statistics_views.recent, name="lte-statistics-recent"),
+    path("statistics/history/", lte_statistics_views.history, name="lte-statistics-history"),
     path("balance/", balance_views.page, name="balance"),
     path("balance/status/", balance_views.status, name="balance-status"),
     path("balance/action/", balance_views.action, name="balance-action"),

@@ -1,0 +1,21 @@
+{% extends 'inbox/base.html' %}{% load static %}
+{% block title %}LTE statistics · UniFi SMS{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'inbox/lte_statistics.css' %}">{% endblock %}
+{% block content %}
+<main class="workspace lte" data-lte-page data-recent-url="{% url 'lte-statistics-recent' %}" data-history-url="{% url 'lte-statistics-history' %}">
+  <div class="page-heading"><div><h1>LTE statistics</h1><p class="muted">Mobile data and signal quality</p></div><div><div class="lte-select" role="group" aria-label="Statistics view"><button type="button" data-panel="recent" aria-pressed="true">Recent</button><button type="button" data-panel="history" aria-pressed="false">Traffic history</button></div><p class="muted" data-last-sample></p></div></div>
+  <p class="alert" data-error role="alert" hidden></p>
+  <section data-section="recent" aria-label="Recent LTE statistics">
+    <div class="lte-toolbar"><div class="lte-select" role="group" aria-label="Time range"><button type="button" data-period="24h" aria-pressed="true">24h</button><button type="button" data-period="7d" aria-pressed="false">7d</button><button type="button" data-period="30d" aria-pressed="false">30d</button></div></div>
+    <div class="lte-grid">
+      <section class="lte-panel"><div class="lte-heading"><div><h2>Mobile data</h2><p class="muted" data-bucket>Usage per hour</p></div><strong class="lte-primary" data-total>—</strong></div><div class="lte-legend"><span><b class="lte-key down"></b> Download <strong data-download>—</strong></span><span><b class="lte-key up"></b> Upload <strong data-upload>—</strong></span></div><div class="lte-plot" data-plot="traffic"></div><p class="muted">Totals cover measured intervals. Gaps mark missing data.</p></section>
+      <section class="lte-panel"><div class="lte-heading"><div><h2>Transfer rate</h2><p class="muted">Observed throughput · Mbit/s</p></div></div><div class="lte-legend"><span><b class="lte-key line"></b> Download</span><span><b class="lte-key dash"></b> Upload</span></div><div class="lte-plot" data-plot="rate"></div><p class="muted" data-rate-caption></p></section>
+      <section class="lte-panel lte-signal"><div class="lte-heading"><div><h2>Signal quality</h2><p class="muted">Latest readings · Higher is better</p></div><div class="lte-select lte-metrics" role="group" aria-label="Signal metric to chart"><button type="button" data-metric="rsrp" aria-pressed="false">RSRP <strong data-reading="rsrp">—</strong></button><button type="button" data-metric="rsrq" aria-pressed="false">RSRQ <strong data-reading="rsrq">—</strong></button><button type="button" data-metric="sinr" aria-pressed="true">SINR <strong data-reading="sinr">—</strong></button></div></div><p class="muted lte-help" data-help aria-live="polite"></p><div class="lte-plot" data-plot="signal"></div><p class="muted">Gaps mark intervals without samples.</p></section>
+    </div>
+  </section>
+  <section class="lte-panel" data-section="history" aria-label="Traffic history" hidden>
+    <div class="lte-history-toolbar"><div class="lte-dates"><label>From <input type="date" data-date="from" required></label><label>To <input type="date" data-date="to" required></label></div><div class="lte-select" role="group" aria-label="Group traffic by"><button type="button" data-group="day" aria-pressed="true">Days</button><button type="button" data-group="month" aria-pressed="false">Months</button></div></div><p class="muted">Dates are inclusive and use UTC.</p>
+    <dl class="lte-totals"><div><dt><b class="lte-key down"></b> Downloaded</dt><dd data-history-download>—</dd></div><div><dt><b class="lte-key up"></b> Uploaded</dt><dd data-history-upload>—</dd></div></dl><div class="lte-plot lte-history-plot" data-plot="history"></div>
+  </section>
+</main>
+{% endblock %}{% block scripts %}<script src="{% static 'inbox/lte_statistics.js' %}" defer></script>{% endblock %}
