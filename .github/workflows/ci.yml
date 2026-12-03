@@ -191,13 +191,15 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_TAG: ${{ inputs.target_tag }}
+          PUSHED_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
         with:
           script: |
-            const {previousRelease} = require(`${process.env.SMOKE_TEST_DIR}/previous-release.cjs`);
+            const {previousRelease, resolveTargetTag} = require(`${process.env.SMOKE_TEST_DIR}/previous-release.cjs`);
             const releases = await github.paginate(github.rest.repos.listReleases, {
               ...context.repo, per_page: 100,
             });
-            const previous = previousRelease(releases, process.env.TARGET_TAG || '');
+            const target = resolveTargetTag(process.env.TARGET_TAG, process.env.PUSHED_TAG);
+            const previous = previousRelease(releases, target);
             if (!previous) {
               core.info('No earlier stable release exists; the first release has no upgrade source.');
               await core.summary.addRaw('Upgrade check skipped: no earlier published stable release exists.').write();
@@ -214,7 +216,7 @@ jobs:
             core.setOutput('image', image);
             core.setOutput('sha', object.sha);
             await core.summary.addHeading('Upgrade compatibility').addRaw(
-              `Source: ${previous.tag_name} (${object.sha}) → ${process.env.TARGET_TAG || 'candidate commit'}`,
+              `Source: ${previous.tag_name} (${object.sha}) → ${target || 'candidate commit'}`,
             ).write();
       - name: Verify preserved data and full SMS, email, REST, MCP, and webhook cycle after upgrade
         id: upgrade

@@ -11,12 +11,19 @@ function compare(left, right) {
   return 0;
 }
 
+function parseTargetTag(value) {
+  const match = targetTag.exec(value);
+  return match && value.length <= 129 &&
+    !match[4]?.split('.').some(part => /^0\d+$/.test(part)) ? match : null;
+}
+
+function resolveTargetTag(explicitTag = '', pushedTag = '') {
+  return explicitTag || (parseTargetTag(pushedTag) ? pushedTag : '');
+}
+
 function previousRelease(releases, target = '') {
-  const ceiling = target ? targetTag.exec(target) : null;
-  if (target && (!ceiling || target.length > 129 ||
-      ceiling[4]?.split('.').some(part => /^0\d+$/.test(part)))) {
-    throw new Error('Invalid target release tag.');
-  }
+  const ceiling = target ? parseTargetTag(target) : null;
+  if (target && !ceiling) throw new Error('Invalid target release tag.');
   let selected = null;
   let selectedVersion = null;
   for (const release of releases) {
@@ -31,4 +38,4 @@ function previousRelease(releases, target = '') {
   return selected;
 }
 
-module.exports = {previousRelease};
+module.exports = {previousRelease, resolveTargetTag};
