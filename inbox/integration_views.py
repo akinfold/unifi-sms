@@ -7,6 +7,7 @@ from django.shortcuts import redirect, render
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_POST, require_http_methods
 
+from .audit import event
 from .api_keys import make_api_key_hash
 from .integration_forms import IntegrationSettingsForm
 from .models import IntegrationSettings, WebhookDelivery, WebhookSettings
@@ -56,6 +57,8 @@ def integrations(request):
             IntegrationSettings.objects.update_or_create(pk=1, defaults=defaults)
         messages.success(request, "API and MCP settings saved. Key changes take effect immediately.")
         return redirect("integration-settings")
+    if form.errors:
+        event("error", "integration.settings_invalid")
     return render(request, "inbox/integration_settings.html", {
         "form": form,
         "rest_has_key": bool(stored.rest_key_hash), "rest_suffix": stored.rest_key_suffix,
@@ -103,6 +106,8 @@ def webhooks(request):
         "pending": WebhookDelivery.objects.filter(sent_at__isnull=True).count(),
         "last_sent": WebhookDelivery.objects.exclude(sent_at=None).order_by("-sent_at").values_list("sent_at", flat=True).first(),
     }
+    if form.errors:
+        event("error", "webhook.settings_invalid")
     return render(request, "inbox/webhook_settings.html", {
         "form": form, "has_secret": bool(values["secret"]),
         "config_error": config_error, "delivery_summary": summary,

@@ -1,6 +1,7 @@
 "use strict";
 const byId = (id) => document.getElementById(id);
 const token = document.querySelector("#csrf input").value;
+let firstStatus = true, requestingPhone = false;
 let phoneBusy = false, importState = "", statusTimer, statusRequestNumber = 0;
 let page = 1, pages = 1, selected = new Set(), opened = null, requestNumber = 0, detailRequestNumber = 0;
 const date = uiDates.dateTime;
@@ -149,7 +150,7 @@ function renderPhone(data) {
     ok: "Device information is checked automatically every hour",
     empty: "This SIM does not provide a phone number.",
     unconfigured: "Configure the LTE SSH connection to read the number.",
-    error: data.numbers.length ? "Update failed. Showing the last saved number." : data.error
+    error: data.numbers.length ? "Could not update the SIM phone number. Showing the last saved number." : data.error
   })[data.state] || "Waiting for device information";
   byId("phone-time").textContent = data.checked_at ? `Last checked ${date(data.checked_at)}` : "";
   byId("phone-status").classList.toggle("has-error", data.state === "error");
@@ -260,12 +261,20 @@ async function syncStatus() {
     byId("device-model").textContent = data.device.model || "Not available";
     renderDeviceImage(data.device.model);
     byId("model-detail").textContent = data.device.error ? (data.device.model ? "Update failed · saved model" : "Could not read device model") : "Model reported by device";
-    renderPhone(data.phone);
+    if (!requestingPhone) renderPhone(data.phone);
+    if (firstStatus) {
+      firstStatus = false;
+      if ((data.phone.state === "error" || data.device.error) &&
+          data.phone.state !== "unconfigured" && !phoneBusy) {
+        void refreshPhone();
+      }
+    }
     const balance = data.balance;
     byId("home-balance").hidden = !balance || !balance.enabled;
     if (balance && balance.enabled) {
       byId("home-balance-amount").textContent = balance.amount == null ? "Not available" : `${balance.amount} ${balance.currency || ""}`;
       byId("home-balance").classList.toggle("low", balance.low);
+      byId("home-balance-time").textContent = balance.checked_at ? "Last checked " + date(balance.checked_at) : "Awaiting the first check";
       byId("home-balance-detail").textContent = [
         balance.low ? "Low balance" : "", balance.stale ? "Last confirmed balance" : "",
       ].filter(Boolean).join(" · ");
@@ -277,19 +286,25 @@ async function syncStatus() {
     if (sequence === statusRequestNumber) scheduleStatusCheck();
   }
 }
-byId("refresh-phone").addEventListener("click", async () => {
+async function refreshPhone() {
+  if (requestingPhone || phoneBusy) return;
+  requestingPhone = true;
   byId("refresh-phone").disabled = true;
   byId("refresh-phone").textContent = "Updating…";
   try {
     renderPhone(await api("/api/phone/refresh/", {}));
-    scheduleStatusCheck();
+    if (!phoneBusy) void syncStatus();
+    else scheduleStatusCheck();
   } catch (error) {
     byId("phone-detail").textContent = error.message;
     byId("phone-status").classList.add("has-error");
     byId("refresh-phone").disabled = false;
     byId("refresh-phone").textContent = "Update from device";
+  } finally {
+    requestingPhone = false;
   }
-});
+}
+byId("refresh-phone").addEventListener("click", refreshPhone);
 let debounce;
 byId("search").addEventListener("input", () => { clearTimeout(debounce); debounce = setTimeout(() => {page = 1; load();}, 250); });
 byId("unread").addEventListener("change", () => {page = 1; load();});

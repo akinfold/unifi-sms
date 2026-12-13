@@ -13,6 +13,7 @@ from django.utils.crypto import salted_hmac
 from modem.client import ModemClient
 from modem.outbound import OutboundError, OutboundSimChanged, OutboundUnknown, validate_text
 
+from . import audit
 from .connection import get_connection
 from .models import BalanceRun, DeviceSettings, IntegrationSettings, OutboundMessage, OutboundProfile, OutboundSetup
 from .rate_limits import reserve, window_key
@@ -122,7 +123,7 @@ def enqueue(owner, payload, request_key):
     ):
         raise ApiError("Too many SMS send requests. Try again in a minute.", 429)
     job = OutboundMessage.objects.create(
-        owner=owner, request_key=request_key, recipient=recipient, text=text,
+        request_id=audit.current_id(), owner=owner, request_key=request_key, recipient=recipient, text=text,
         text_digest=digest, profile_revision=profile.revision, detail="Waiting for the modem.",
     )
     return _job_data(job)
@@ -158,6 +159,7 @@ def setup_action(action, phone=None):
         if setup.connection_id == identity and setup.state in RUNNING:
             return
         OutboundSetup.objects.update_or_create(pk=1, defaults={
+            "request_id": audit.current_id(),
             "run": uuid.uuid4(), "connection_id": identity, "state": "discovering",
             "detail": "Checking SMS support and the SIM number.", "sim": "", "detected_number": "",
             "phone": "", "profiles": [], "attempts": [], "deadline": None,
@@ -170,6 +172,7 @@ def setup_action(action, phone=None):
             connection_id=identity, state__in=("queued", "requesting", "waiting", "activating"),
         ).exists():
             raise ApiError("Wait for the current balance request to finish.", 409)
+        setup.request_id = audit.current_id()
         setup.phone = _phone(phone)
         setup.state, setup.detail = "queued", "Waiting to test the first profile."
     elif action == "cancel" and setup.state in RUNNING:
@@ -216,6 +219,8 @@ def match_setup_receipt(identity, decoded):
 
 
 def _update_setup(setup, **changes):
+    if changes.get("state") == "failed":
+        audit.event("error", "sms.setup_failed", state=setup.state)
     return OutboundSetup.objects.filter(pk=1, run=setup.run, state=setup.state).update(
         updated_at=timezone.now(), **changes
     )
@@ -282,14 +287,24 @@ def _test_next(setup, config, client_factory):
 
 
 def _setup_tick(setup, identity, config, client_factory):
-    now = timezone.now()
-    if setup.connection_id != identity or not config or not config.configured:
+    changed = setup.connection_id != identity or not config or not config.configured
+    if not changed:
+        if setup.state == "waiting" and timezone.now() < setup.deadline:
+            return
+        if setup.state in ("number", "verified") and timezone.now() - setup.updated_at < CANCEL_AFTER:
+            return
+    with audit.operation("sms.setup", request_id=setup.request_id, state=setup.state):
+        _advance_setup(setup, config, client_factory, changed)
+
+
+def _advance_setup(setup, config, client_factory, changed):
+    if changed:
         _update_setup(setup, state="failed", detail="The LTE device connection changed.", deadline=None)
     elif setup.state == "sending":
-        _finish_attempt(setup, "waiting", "Submission interrupted. Waiting for the test SMS.", "waiting", now + WAIT_TIME)
-    elif setup.state == "waiting" and now >= setup.deadline:
+        _finish_attempt(setup, "waiting", "Submission interrupted. Waiting for the test SMS.", "waiting", timezone.now() + WAIT_TIME)
+    elif setup.state == "waiting":
         _finish_attempt(setup, "timed_out", "No test SMS arrived before the timeout.", "queued")
-    elif setup.state in ("number", "verified") and now - setup.updated_at >= CANCEL_AFTER:
+    elif setup.state in ("number", "verified"):
         _update_setup(setup, state="canceled", detail="Setup timed out. Start again to test SMS sending.", deadline=None)
     elif setup.state == "discovering":
         _discover(setup, config, client_factory)
@@ -298,16 +313,25 @@ def _setup_tick(setup, identity, config, client_factory):
 
 
 def _complete_job(job, status, detail, reference=""):
+    audit.event("access" if status == "accepted" else "error", "sms.result",
+                outcome=status, job_id=str(job.pk), reason_id=audit.digest(detail))
     OutboundMessage.objects.filter(pk=job.pk, status="sending").update(
         status=status, detail=detail, modem_ref=reference[:64], text="", updated_at=timezone.now()
     )
 
 
 def _job_tick(identity, config, client_factory):
+    queued = OutboundMessage.objects.filter(status="queued").order_by("created_at", "pk").first()
+    if queued:
+        with audit.operation("sms.send", request_id=queued.request_id, job_id=str(queued.pk)):
+            _submit(queued.pk, identity, config, client_factory)
+
+
+def _submit(pk, identity, config, client_factory):
     with transaction.atomic():
         if OutboundSetup.objects.filter(pk=1, connection_id=identity, state__in=TESTING).exists():
             return
-        job = OutboundMessage.objects.filter(status="queued").order_by("created_at", "pk").first()
+        job = OutboundMessage.objects.filter(pk=pk, status="queued").first()
         if job is None:
             return
         profile = active_profile(identity)
@@ -361,9 +385,9 @@ def tick(client_factory=ModemClient):
         if not acquired:
             return
         # A send left in progress may already have reached the carrier.
-        OutboundMessage.objects.filter(status="sending").update(
-            status="unknown", detail=UNCONFIRMED, text="", updated_at=timezone.now()
-        )
+        for job in OutboundMessage.objects.filter(status="sending"):
+            with audit.operation("sms.interrupted", request_id=job.request_id):
+                _complete_job(job, "unknown", UNCONFIRMED)
         with trust_lock():
             identity = connection_id()
             try:

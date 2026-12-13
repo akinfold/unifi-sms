@@ -7,6 +7,7 @@ import struct
 import time
 from pathlib import Path
 
+from .audit import digest, parameterized, trace
 from .outbound import OutboundError, OutboundUnknown
 from .ssh import command_deadline
 
@@ -71,6 +72,11 @@ class WMS:
             data.extend(chunk)
         return data
 
+    @parameterized("qmi.request", lambda self, service, message, fields=b"": {
+        "protocol": "qmi", "service": service, "message_code": message,
+        "transaction": self.transaction + 1, "payload_id": digest(fields),
+        "payload_bytes": len(fields), "timeout": self.timeout,
+    })
     def request(self, service, message, fields=b""):
         self.transaction += 1
         cid = 0 if service == _CTL else self.clients[service]
@@ -128,6 +134,10 @@ class WMS:
             with contextlib.suppress(Exception):
                 self.request(_CTL, 0x0023, _tlv(1, bytes([service, cid])))
 
+    @parameterized("qmi.sms.submit", lambda self, pdu, ims: {
+        "protocol": "qmi", "ims": ims, "payload_id": digest(pdu),
+        "payload_bytes": len(pdu), "timeout": self.timeout,
+    })
     def send(self, pdu, ims):
         data = _tlv(1, struct.pack("<BH", 6, len(pdu)) + pdu) + _tlv(0x13, bytes([ims]))
         try:
@@ -182,8 +192,10 @@ chmod 700 "$tmp/bridge" || exit 1
         with command_deadline(ssh, startup_timeout) as deadline:
             channel = ssh.get_transport().open_session(timeout=max(0.001, deadline - time.monotonic()))
             channel.settimeout(max(0.001, deadline - time.monotonic()))
-            channel.exec_command(script)
-            channel.sendall(binary)
+            with trace("ssh.qmi.start", protocol="ssh", command_type="qmi_bridge",
+                       device_id=digest(device), payload_bytes=len(binary), timeout=startup_timeout):
+                channel.exec_command(script)
+                channel.sendall(binary)
         wms = WMS(channel, timeout)
         wms.open()
         yield wms

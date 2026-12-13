@@ -76,6 +76,8 @@ class LteDailyTraffic(models.Model):
 
 
 class DeviceInfo(models.Model):
+    scheduled_at = models.DateTimeField(null=True)
+    request_id = models.CharField(max_length=64, blank=True, default="")
     source = models.CharField(max_length=64, primary_key=True)
     numbers = models.JSONField(default=list)
     model = models.CharField(max_length=64, blank=True)
@@ -89,6 +91,7 @@ class DeviceInfo(models.Model):
 
 
 class DeviceSettings(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
     host = models.CharField(max_length=253, blank=True)
     port = models.PositiveIntegerField(default=22)
@@ -171,6 +174,7 @@ class SMTPSettings(models.Model):
 
 
 class ForwardDelivery(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     message = models.OneToOneField(Message, on_delete=models.CASCADE, related_name="forwarding")
     token = models.UUIDField(default=uuid.uuid4, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -213,6 +217,7 @@ class WebhookSettings(models.Model):
 
 
 class WebhookDelivery(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     message = models.OneToOneField(Message, on_delete=models.CASCADE, related_name="webhook")
     token = models.UUIDField(default=uuid.uuid4, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -227,6 +232,7 @@ class WebhookDelivery(models.Model):
 
 
 class OutboundSetup(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
     run = models.UUIDField(default=uuid.uuid4, editable=False)
     connection_id = models.CharField(max_length=64, blank=True)
@@ -250,6 +256,7 @@ class OutboundProfile(models.Model):
 
 
 class OutboundMessage(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     owner = models.CharField(max_length=128)
     request_key = models.CharField(max_length=128)
@@ -269,6 +276,8 @@ class OutboundMessage(models.Model):
 
 
 class BalanceMonitor(models.Model):
+    alert_request_id = models.CharField(max_length=64, blank=True, default="")
+    request_id = models.CharField(max_length=64, blank=True, default="")
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
     revision = models.UUIDField(default=uuid.uuid4, editable=False)
     enabled = models.BooleanField(default=False)
@@ -289,6 +298,7 @@ class BalanceMonitor(models.Model):
 
 
 class BalanceRun(models.Model):
+    request_id = models.CharField(max_length=64, blank=True, default="")
     key = models.CharField(max_length=8, primary_key=True)
     revision = models.UUIDField(default=uuid.uuid4, editable=False)
     connection_id = models.CharField(max_length=64, blank=True)
@@ -307,3 +317,6 @@ class BalanceRun(models.Model):
     checked_at = models.DateTimeField(null=True)
     settings = models.JSONField(default=dict)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+from .recovery_models import DeviceRecovery, DeviceRecoveryReport  # noqa: E402, F401

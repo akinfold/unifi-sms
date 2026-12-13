@@ -15,6 +15,7 @@ from django.shortcuts import redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from .audit import event
 from .connection import queued_import_at
 from .device import configured, device_status, phone_status, request_phone_refresh
 from .forms import AdminAuthenticationForm, SetupForm
@@ -82,6 +83,7 @@ class AdminLogin(LoginView):
         return super().dispatch(request, *args, **kwargs)
 
     def form_invalid(self, form):
+        event("error", "login.rejected")
         reserve(self.failure_buckets, 900)
         return super().form_invalid(form)
 
@@ -108,6 +110,8 @@ def setup(request):
             installation.save()
         login(request, user)
         return redirect("home")
+    if request.method == "POST":
+        event("error", "setup.invalid")
     return render(request, "inbox/setup.html", {"form": form})
 
 

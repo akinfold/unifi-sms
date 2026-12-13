@@ -55,6 +55,7 @@ docker pull "$IMAGE"
 docker run -d \
   --name unifi-sms-app \
   --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=7 \
   --stop-timeout 45 \
   --publish "${NAS_IP}:${HOST_PORT}:8000" \
   --env DATA_DIR=/data \
@@ -111,6 +112,11 @@ services:
     pull_policy: always
     container_name: unifi-sms-app
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "7"
     ports:
       - "10.20.30.10:8098:8000"
     environment:

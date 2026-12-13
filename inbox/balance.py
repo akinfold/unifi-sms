@@ -11,6 +11,7 @@ from modem.balance import BalanceReplyTimeout
 from modem.client import ModemClient
 from modem.outbound import OutboundError, OutboundSimChanged, OutboundUnknown
 
+from . import audit
 from .balance_alerts import deliver_alerts, smtp_config
 from .balance_profiles import (
     carrier_details, network_hint, parse_balance, readable_balance_reply, recognize_amount, test_profile,
@@ -205,7 +206,7 @@ def _discard_reply(run):
 
 def _reset(run, state="idle", detail=""):
     _discard_reply(run)
-    return BalanceRun(key=run.key, state=state, detail=detail)
+    return BalanceRun(key=run.key, state=state, detail=detail, request_id=audit.current_id())
 
 
 def _require_active(monitor, identity):
@@ -265,7 +266,8 @@ def action(name, payload):
             if monitor.next_check_at and monitor.next_check_at <= timezone.now():
                 return status()
             monitor.next_check_at = timezone.now()
-            monitor.save(update_fields=["next_check_at"])
+            monitor.request_id = audit.current_id()
+            monitor.save(update_fields=["next_check_at", "request_id"])
         else:
             cleaned = _form(payload, identity, monitor.sim)
             for channel, field in (("email", "email"), ("sms", "phone")):
@@ -294,6 +296,7 @@ def action(name, payload):
                 phone = payload.get("subscriber_number")
                 if not isinstance(phone, str) or not PHONE.fullmatch(phone.strip()):
                     raise ApiError("Enter the SIM phone number in international format, starting with +.")
+                setup.request_id = audit.current_id()
                 setup.subscriber_number = phone.strip()
                 setup.state, setup.detail = "identifying", "Identifying the SIM’s home carrier."
                 setup.save()
@@ -326,6 +329,7 @@ def action(name, payload):
                 setup.state = "verified"
                 setup.save(update_fields=["state", "updated_at"])
             elif name == "enable" and setup.state == "confirmed":
+                setup.request_id = audit.current_id()
                 setup.settings = _form(payload, identity, setup.sim)
                 setup.state, setup.detail = "activating", "Verifying the SIM before enabling monitoring."
                 setup.save()
@@ -352,7 +356,7 @@ def _mark_reply(message):
     message.save(update_fields=["is_balance_reply"])
 
 
-def _store_result(monitor, amount, checked_at):
+def _store_result(monitor, amount, checked_at, request_id):
     monitor.amount, monitor.checked_at = amount, checked_at
     monitor.state, monitor.detail = "ok", ""
     monitor.next_check_at = checked_at + timedelta(
@@ -360,6 +364,7 @@ def _store_result(monitor, amount, checked_at):
     )
     low = monitor.threshold is not None and amount <= Decimal(monitor.threshold)
     if low and not monitor.low:
+        monitor.alert_request_id = request_id
         monitor.alerts = {
             channel: "pending"
             for channel, recipient in (("email", monitor.email), ("sms", monitor.phone))
@@ -380,6 +385,7 @@ def _store_failure(monitor, detail):
 
 
 def _fail(run, detail, *, suspend=False):
+    audit.event("error", "balance.failed", phase=run.state, reason_id=audit.digest(detail))
     run.state, run.detail, run.deadline = "failed", detail, None
     if suspend and run.key == "setup":
         run.sim = run.subscriber_number = ""
@@ -405,7 +411,7 @@ def _receive(run, reply, checked_at, message=None):
         run.reply_message = message
         _verified(run, amount, reply[:MAX_REPLY], checked_at)
         if run.key == "check":
-            _store_result(_monitor(), amount, checked_at)
+            _store_result(_monitor(), amount, checked_at, run.request_id)
             run.reply, run.reply_message = "", None
         run.save()
         return True
@@ -452,9 +458,13 @@ def _begin_check(monitor, identity, now):
     if not monitor.enabled or not monitor.next_check_at or monitor.next_check_at > now:
         return
     run = BalanceRun(
+        request_id=monitor.request_id or uuid.uuid4().hex,
         key="check", revision=monitor.revision, state="queued", connection_id=identity,
         sim=monitor.sim, profiles=[monitor.profile],
     )
+    if monitor.request_id:
+        monitor.request_id = ""
+        monitor.save(update_fields=["request_id"])
     run.save()
     return run
 
@@ -470,7 +480,7 @@ def _activate(run, monitor):
     monitor.profile, monitor.revision = _profile(run), uuid.uuid4()
     for field, value in run.settings.items():
         setattr(monitor, field, value)
-    _store_result(monitor, run.amount, run.checked_at)
+    _store_result(monitor, run.amount, run.checked_at, run.request_id)
     _reset(run).save()
 
 
@@ -587,12 +597,14 @@ def _next_run(identity):
             _reset(run, "failed", "Start setup again to identify the SIM phone number.").save()
             continue
         if run.state == "requesting":
-            _fail(run, UNCONFIRMED)
+            with audit.operation("balance.interrupted", request_id=run.request_id):
+                _fail(run, UNCONFIRMED)
             continue
         if run.state == "waiting":
             if run.deadline > now:
                 return
-            _fail(run, "No matching balance SMS arrived before the timeout.")
+            with audit.operation("balance.timeout", request_id=run.request_id):
+                _fail(run, "No matching balance SMS arrived before the timeout.")
         if run.key == "setup" and now - run.updated_at > WIZARD_TTL:
             _reset(run, "failed", "Setup expired. Run setup again to check the current SIM.").save()
             continue
@@ -625,14 +637,15 @@ def tick(client_factory=ModemClient):
             except ValueError:
                 config = None
             if run:
-                if not config or not config.configured:
-                    with transaction.atomic():
-                        current = _run(run.key)
-                        if current.revision == run.revision and current.state == run.state:
-                            _fail(current, SESSION_FAILED)
-                elif run.state in ("detecting", "identifying", "activating"):
-                    _probe(run, config, client_factory)
-                else:
-                    _request(run, config, client_factory)
+                with audit.operation("balance.run", request_id=run.request_id, phase=run.state):
+                    if not config or not config.configured:
+                        with transaction.atomic():
+                            current = _run(run.key)
+                            if current.revision == run.revision and current.state == run.state:
+                                _fail(current, SESSION_FAILED)
+                    elif run.state in ("detecting", "identifying", "activating"):
+                        _probe(run, config, client_factory)
+                    else:
+                        _request(run, config, client_factory)
             if not waiting_for_reply(identity):
                 deliver_alerts(identity, config, client_factory)

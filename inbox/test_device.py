@@ -50,7 +50,7 @@ class PhoneNumberTests(TestCase):
         refresh_phone_once(self.factory)
         self.modem.phone_numbers.assert_called_once_with()
         self.modem.device_model.assert_called_once_with()
-        DeviceInfo.objects.update(attempted_at=timezone.now() - timedelta(hours=2))
+        DeviceInfo.objects.update(scheduled_at=timezone.now() - timedelta(hours=2))
         refresh_phone_once(self.factory)
         self.assertEqual(self.modem.phone_numbers.call_count, 2)
         self.modem.list_pdus.assert_not_called()
