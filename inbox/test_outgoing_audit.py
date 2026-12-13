@@ -76,14 +76,39 @@ class OutgoingAuditTests(SimpleTestCase):
         url = "https://private.example.test/path?token=private-query"
         with operation("test.webhook") as request_id, patch("inbox.webhooks.subprocess.Popen", return_value=process):
             with self.assertRaises(_WebhookHTTPError):
-                _post(url, {"text": "private-sms-text"}, "private-secret", "X-Secret", "private-token")
+                _post(url, {"text": "private-sms-text \u2603"}, "private-secret", "X-Secret", "private-token")
         error = self.entries("error")[-1]
         self.assertEqual(error["request_id"], request_id)
         self.assertEqual(error["fields"]["status_code"], 429)
         self.assertEqual(error["fields"]["endpoint_id"], digest(url))
+        sent = json.loads(process.communicate.call_args.args[0])["body"].encode("utf-8")
+        self.assertEqual(sent, '{"text":"private-sms-text \u2603"}'.encode("utf-8"))
+        self.assertEqual(error["fields"]["payload_id"], digest(sent))
+        self.assertEqual(error["fields"]["payload_bytes"], len(sent))
         serialized = json.dumps(self.entries("requests") + self.entries("error"))
         for private in ("private.example", "private-query", "private-sms-text", "private-secret", "private-token"):
             self.assertNotIn(private, serialized)
+
+    def test_webhook_preparation_uses_the_request_deadline(self):
+        with (
+            operation("test.webhook") as request_id,
+            patch("inbox.webhooks.time") as clock,
+            patch("modem.audit.time") as audit_clock,
+            patch("inbox.webhooks.subprocess.Popen") as spawn,
+            patch("inbox.webhooks._POST_TIMEOUT", 1),
+        ):
+            clock.monotonic.side_effect = [10.0, 11.1]
+            audit_clock.monotonic.return_value = 11.1
+            with self.assertRaises(TimeoutError):
+                _post("https://example.test/", {}, "private-key", "X-Secret", "private-token")
+            spawn.assert_not_called()
+        entries = self.entries("requests")
+        self.assertEqual([item["fields"]["status"] for item in entries], ["started", "failed"])
+        error = self.entries("error")[-1]
+        self.assertEqual(error["request_id"], request_id)
+        self.assertEqual(error["fields"]["reason"], "timeout")
+        self.assertEqual(error["fields"]["duration_ms"], 1100.0)
+        self.assertNotIn("private-", json.dumps(entries + [error]))
 
     def test_smtp_test_failure_records_code_and_keyed_recipient(self):
         import smtplib

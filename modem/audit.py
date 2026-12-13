@@ -71,8 +71,9 @@ def failure_fields(error):
 
 
 @contextmanager
-def trace(action, **fields):
-    started = time.monotonic()
+def trace(action, *, started=None, **fields):
+    if started is None:
+        started = time.monotonic()
     event("requests", action, status="started", **fields)
     try:
         yield

@@ -13,7 +13,7 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 
-from modem.audit import digest, parameterized
+from modem.audit import digest, trace
 
 from .audit import current_id, event, operation
 from .models import WebhookDelivery
@@ -67,13 +67,20 @@ def _retry_time(attempts):
     return timezone.now() + timedelta(seconds=min(3600, 60 * 2 ** min(attempts - 1, 6)))
 
 
-@parameterized("webhook.post", lambda url, payload, secret, secret_header, token: {
-    "protocol": "http", "method": "POST", "endpoint_id": digest(url), "timeout": _POST_TIMEOUT,
-    "payload_id": digest(payload),
-    "payload_bytes": len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
-})
 def _post(url, payload, secret, secret_header, token):
-    deadline = time.monotonic() + _POST_TIMEOUT
+    started = time.monotonic()
+    deadline = started + _POST_TIMEOUT
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = body.encode("utf-8")
+    with trace("webhook.post", started=started, protocol="http", method="POST",
+               endpoint_id=digest(url), timeout=_POST_TIMEOUT,
+               payload_id=digest(raw), payload_bytes=len(raw)):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Webhook request timed out")
+        _send_post(url, body, secret, secret_header, token, deadline)
+
+
+def _send_post(url, body, secret, secret_header, token, deadline):
     headers = {
         "Content-Type": "application/json; charset=utf-8",
         "Idempotency-Key": str(token),
@@ -82,10 +89,13 @@ def _post(url, payload, secret, secret_header, token):
         headers[secret_header] = secret
     values = {
         "url": url,
-        "body": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        "body": body,
         "headers": headers,
         "timeout": _POST_TIMEOUT,
     }
+    request = json.dumps(values).encode("utf-8")
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Webhook request timed out")
     # A socket timeout cannot bound DNS or a peer that keeps sending header bytes.
     # Process isolation lets the worker cancel all network operations and reap them.
     with subprocess.Popen(
@@ -93,11 +103,11 @@ def _post(url, payload, secret, secret_header, token):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         try:
-            output, _ = process.communicate(
-                json.dumps(values).encode("utf-8"),
-                timeout=max(0.001, deadline - time.monotonic()),
-            )
-        except subprocess.TimeoutExpired:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Webhook request timed out")
+            output, _ = process.communicate(request, timeout=remaining)
+        except (subprocess.TimeoutExpired, TimeoutError):
             process.kill()
             process.communicate()
             raise TimeoutError("Webhook request timed out") from None
