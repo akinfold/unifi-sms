@@ -329,8 +329,10 @@ def event(stream, action, **fields):
         pass
     if record is not None:
         try:
-            sys.stdout.write(json.dumps(record, separators=(",", ":"), ensure_ascii=True) + "\n")
-            sys.stdout.flush()
+            # Keep stdout available for machine-readable command results.
+            # The original stream bypasses the management command diagnostic hook.
+            sys.__stderr__.write(json.dumps(record, separators=(",", ":"), ensure_ascii=True) + "\n")
+            sys.__stderr__.flush()
         except Exception:
             pass
 

@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +21,7 @@ from inbox import audit
 def _writer(data_dir, count):
     from django.conf import settings
     settings.DATA_DIR = Path(data_dir)
-    with open(os.devnull, "w") as sink, redirect_stdout(sink):
+    with open(os.devnull, "w") as sink, patch.object(sys, "__stderr__", sink):
         for _ in range(count):
             audit.event("access", "test.concurrent", count=1)
 
@@ -38,7 +37,7 @@ class AuditTests(SimpleTestCase):
         self.settings.enable()
         self.addCleanup(self.settings.disable)
         self.output = io.StringIO()
-        self.console = redirect_stdout(self.output)
+        self.console = patch.object(sys, "__stderr__", self.output)
         self.console.__enter__()
         self.addCleanup(self.console.__exit__, None, None, None)
 
@@ -63,11 +62,21 @@ class AuditTests(SimpleTestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(marker, result.stderr + result.stdout)
-                records = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                records = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
                 root = next(row["request_id"] for row in records if row["action"] == "cli.command.start")
                 self.assertTrue(any(row["stream"] == "error" and row["request_id"] == root for row in records))
         for stream in audit.STREAMS:
             self.assertNotIn(marker.encode(), audit.snapshot(stream))
+
+    def test_command_output_remains_a_single_json_document(self):
+        result = subprocess.run(
+            [sys.executable, "-c", "from inbox.audit import event; "
+             "event('requests', 'test.delivery'); print('{\"sent\": true}')"],
+            cwd=Path(__file__).resolve().parents[1], env={**os.environ, "DATA_DIR": str(self.data)},
+            text=True, capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout), {"sent": True})
+        self.assertEqual(json.loads(result.stderr), self.entries("requests")[0])
 
     def test_nested_ids_and_trusted_job_override(self):
         self.assertEqual(audit.current_id(), "")
