@@ -1,4 +1,5 @@
 from django.core.management.base import BaseCommand
+from inbox.audit import event
 from inbox.views import initialized
 
 
@@ -7,4 +8,4 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         if not initialized():
-            self.stdout.write("Open /setup/ to create the administrator.")
+            event("access", "setup.required", route="/setup/")

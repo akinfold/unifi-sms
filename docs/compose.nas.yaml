@@ -5,6 +5,11 @@ services:
     pull_policy: always
     container_name: unifi-sms-app
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "7"
     ports:
       # NAS_IP:HOST_PORT:CONTAINER_PORT. Replace the example NAS IP.
       # If 8098 is busy, use a free host port (e.g. 18098); keep 8000.

@@ -1,6 +1,7 @@
 import os
 from ipaddress import ip_network
 from pathlib import Path
+from .logging_config import LOGGING as LOGGING
 from .secrets import persistent_secret
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -19,6 +20,7 @@ INSTALLED_APPS = [
     "inbox",
 ]
 MIDDLEWARE = [
+    "inbox.audit.AuditMiddleware",
     "inbox.middleware.TrustedProxyMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -91,11 +93,15 @@ SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]
 SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT
 SECURE_HSTS_SECONDS = 31536000 if SECURE_SSL_REDIRECT else 0
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
-TRUSTED_PROXY_CIDRS = tuple(
-    str(ip_network(value.strip(), strict=False))
-    for value in os.environ.get("TRUSTED_PROXY_CIDRS", "").split(",") if value.strip()
-)
+try:
+    TRUSTED_PROXY_CIDRS = tuple(
+        str(ip_network(value.strip(), strict=False))
+        for value in os.environ.get("TRUSTED_PROXY_CIDRS", "").split(",") if value.strip()
+    )
+except ValueError:
+    raise ValueError("Invalid trusted proxy network") from None
 # Middleware removes forwarding headers from untrusted peers before Django reads them.
 if TRUST_PROXY:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 POLL_INTERVAL = 60
+TEST_RUNNER = "config.test_runner.TestRunner"

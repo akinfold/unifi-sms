@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods, require_POST
 
+from .audit import current_id, event
 from .connection import decrypt_secret, encrypt_secret, get_connection
 from .connection_forms import AddressForm, SSHAccessForm
 from .device import device_source, request_phone_refresh
@@ -87,6 +88,7 @@ def device_settings(request):
     if action == "choose-address":
         form = AddressForm(request.POST)
         if not form.is_valid():
+            event("error", "connection.settings_invalid")
             return _render(request, active, draft, step="address", form=form)
         if draft:
             draft.delete()
@@ -133,6 +135,7 @@ def device_settings(request):
             secrets["private_key"] = ""
         form = SSHAccessForm(request.POST, stored_password=secrets["password"], stored_private_key=secrets["private_key"])
         if not form.is_valid():
+            event("error", "connection.settings_invalid")
             return _render(request, active, draft, step="access", form=form,
                            error="Access settings were not saved. Correct the fields below.")
         data = form.cleaned_data
@@ -208,7 +211,7 @@ def device_settings(request):
                     "auth_method": draft.auth_method, "password": draft.password, "private_key": draft.private_key,
                     "key_file": "", "known_hosts": str(settings.DATA_DIR / "known_hosts"),
                     "host_keys": f'{lookup} {probe["host_key"]}', "fingerprint": fingerprint,
-                    "trusted_at": timezone.now(), "model": probe["model"], "name": probe["name"],
+                    "request_id": current_id(), "trusted_at": timezone.now(), "model": probe["model"], "name": probe["name"],
                     "address": probe["address"], "public_key": draft.public_key,
                 })
                 config = get_connection(_locked=True)
@@ -217,7 +220,8 @@ def device_settings(request):
                     "numbers": probe["numbers"], "checked_at": timezone.now(),
                 })
                 draft.delete()
-        except (OSError, ValueError, KeyError, DatabaseError):
+        except (OSError, ValueError, KeyError, DatabaseError) as exc:
+            event("error", "device.trust_failed", exception=exc)
             return _render(request, active, draft, step="trust",
                            error="Could not save the trusted device. Your previous connection is unchanged. Check the persistent data volume and try again.")
         request.session.pop("device_step", None)

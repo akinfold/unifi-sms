@@ -1,0 +1,32 @@
+{% extends 'inbox/base.html' %}{% load static %}
+{% block title %}Logs · UniFi SMS{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'inbox/logs.css' %}">{% endblock %}
+{% block content %}
+<main class="workspace logs" data-entries="{% url 'log-entries' %}">
+  <section class="page-heading">
+    <div><div class="eyebrow">DIAGNOSTICS</div><h1>Logs</h1>
+      <p class="muted">Up to 7 days of activity, limited to 64 MiB per log. Times are in UTC.</p>
+    </div>
+    <a class="quiet download" href="{% url 'log-archive' %}" download>Download all logs (.zip)</a>
+  </section>
+  <div class="mailbox">
+    <div class="toolbar">
+      <label>Log
+        <select id="stream">{% for stream in streams %}<option value="{{ stream }}">{{ stream }}.log</option>{% endfor %}</select>
+      </label>
+      <input id="filter" type="search" placeholder="Filter loaded events by request ID or text" aria-label="Filter loaded events">
+      <button class="quiet" type="button" id="follow">Pause</button>
+    </div>
+    <div class="log-info">
+      <span role="status" id="log-status">Loading events…</span>
+      <label id="hide-self"><input id="quiet" type="checkbox" checked> Hide log viewer requests</label>
+    </div>
+    <div class="log-scroll" tabindex="0" role="region" aria-label="Events, newest first">
+      <div id="events"></div>
+      <p id="log-empty" hidden>No matching events in the loaded entries.</p>
+      <button class="quiet" id="older" type="button" hidden>Load older events</button>
+    </div>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}<script src="{% static 'inbox/logs.js' %}" defer></script>{% endblock %}

@@ -9,6 +9,9 @@ import socket
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+
+from modem.audit import digest, event, failure_fields, trace
 from itertools import zip_longest
 from pathlib import Path
 
@@ -187,7 +190,9 @@ def _udp_devices(networks, selected=None):
                 if time.monotonic() >= deadline:
                     break
                 try:
-                    sock.sendto(probe, (target, DISCOVERY_PORT))
+                    with trace("discovery.udp.send", protocol="udp", endpoint_id=digest(target),
+                               port=DISCOVERY_PORT, probe_version=probe[0], payload_bytes=len(probe)):
+                        sock.sendto(probe, (target, DISCOVERY_PORT))
                 except OSError:
                     continue
 
@@ -200,7 +205,13 @@ def _udp_devices(networks, selected=None):
                 break
             try:
                 payload, sender = sock.recvfrom(4096)
-            except (BlockingIOError, OSError):
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                fields = {"protocol": "udp", "port": DISCOVERY_PORT,
+                          "status": "failed", **failure_fields(error)}
+                event("requests", "discovery.udp.receive", **fields)
+                event("error", "discovery.udp.receive", **fields)
                 continue
             if sender[1] != DISCOVERY_PORT:
                 continue
@@ -228,9 +239,20 @@ def _ssh_candidates(networks, port=22):
     exhausted = False
     deadline = time.monotonic() + SEARCH_SECONDS
     with selectors.DefaultSelector() as selector:
-        def close(sock):
+        def close(sock, *, reason=None, status_code=None):
             selector.unregister(sock)
-            pending.pop(sock)
+            state = pending.pop(sock)
+            fields = {"protocol": "tcp", "endpoint_id": digest(state["address"]), "port": port,
+                      "timeout": SSH_CONNECT_SECONDS + SSH_BANNER_SECONDS,
+                      "status": "failed" if reason else "succeeded",
+                      "duration_ms": round((time.monotonic() - state["started"]) * 1000, 3)}
+            if reason:
+                fields["reason"] = reason
+            if status_code is not None:
+                fields["status_code"] = status_code
+            event("requests", "discovery.ssh.banner", **fields)
+            if reason:
+                event("error", "discovery.ssh.banner", **fields)
             sock.close()
 
         try:
@@ -241,26 +263,39 @@ def _ssh_candidates(networks, port=22):
                         exhausted = True
                         break
                     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    started = time.monotonic()
+                    fields = {"protocol": "tcp", "endpoint_id": digest(address), "port": port,
+                              "timeout": SSH_CONNECT_SECONDS + SSH_BANNER_SECONDS}
+                    event("requests", "discovery.ssh.banner", status="started", **fields)
                     try:
                         sock.setblocking(False)
                         error = sock.connect_ex((address, port))
                         if error not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK,
                                          errno.EALREADY, errno.EINTR):
+                            failure = {**fields, "status": "failed", "reason": "connection_failed",
+                                       "status_code": error,
+                                       "duration_ms": round((time.monotonic() - started) * 1000, 3)}
+                            event("requests", "discovery.ssh.banner", **failure)
+                            event("error", "discovery.ssh.banner", **failure)
                             sock.close()
                             continue
                         selector.register(sock, selectors.EVENT_WRITE)
                         pending[sock] = {
-                            "address": address, "connected": False, "data": b"",
+                            "address": address, "connected": False, "data": b"", "started": started,
                             "expires": time.monotonic() + SSH_CONNECT_SECONDS,
                         }
-                    except OSError:
+                    except OSError as error:
+                        failure = {**fields, **failure_fields(error), "status": "failed",
+                                   "duration_ms": round((time.monotonic() - started) * 1000, 3)}
+                        event("requests", "discovery.ssh.banner", **failure)
+                        event("error", "discovery.ssh.banner", **failure)
                         sock.close()
                 if not pending and exhausted:
                     break
                 now = time.monotonic()
                 for sock, state in list(pending.items()):
                     if now >= state["expires"]:
-                        close(sock)
+                        close(sock, reason="timeout")
                 if not pending:
                     continue
                 timeout = max(0, min(deadline - now,
@@ -270,8 +305,9 @@ def _ssh_candidates(networks, port=22):
                     state = pending[sock]
                     try:
                         if not state["connected"]:
-                            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
-                                close(sock)
+                            error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            if error:
+                                close(sock, reason="connection_failed", status_code=error)
                                 continue
                             state["connected"] = True
                             state["expires"] = time.monotonic() + SSH_BANNER_SECONDS
@@ -286,14 +322,14 @@ def _ssh_candidates(networks, port=22):
                             })
                             close(sock)
                         elif not chunk or b"\n" in state["data"] or len(state["data"]) >= 255:
-                            close(sock)
+                            close(sock, reason="invalid_banner")
                     except BlockingIOError:
                         continue
-                    except OSError:
-                        close(sock)
+                    except OSError as error:
+                        close(sock, reason="network_failed", status_code=error.errno)
         finally:
             for sock in list(pending):
-                close(sock)
+                close(sock, reason="search_deadline")
     return found
 
 
@@ -303,8 +339,10 @@ def _reverse_hostname(resolver, address, deadline):
     if remaining <= 0:
         return ""
     try:
-        answers = resolver.resolve_address(address, lifetime=min(DNS_QUERY_SECONDS, remaining))
-        hostname = answers[0].target.to_text(omit_final_dot=True)
+        with trace("dns.ptr", protocol="dns", endpoint_id=digest(address),
+                   query_type="PTR", timeout=min(DNS_QUERY_SECONDS, remaining)):
+            answers = resolver.resolve_address(address, lifetime=min(DNS_QUERY_SECONDS, remaining))
+            hostname = answers[0].target.to_text(omit_final_dot=True)
     except (dns.exception.DNSException, OSError, IndexError):
         return ""
     if len(hostname) > 253 or not all(_HOST_LABEL.fullmatch(label) for label in hostname.split(".")):
@@ -324,9 +362,9 @@ def _with_hostnames(devices):
     if resolver is not None:
         deadline = time.monotonic() + DNS_SECONDS
         with ThreadPoolExecutor(max_workers=MAX_DNS_WORKERS) as pool:
-            hostnames = list(pool.map(
-                lambda device: _reverse_hostname(resolver, device["address"], deadline), devices,
-            ))
+            futures = [pool.submit(copy_context().run, _reverse_hostname,
+                                   resolver, device["address"], deadline) for device in devices]
+            hostnames = [future.result() for future in futures]
     results = []
     for device, hostname in zip(devices, hostnames):
         label = hostname.partition(".")[0]
@@ -346,8 +384,8 @@ def discover_devices(network=None):
     networks = [_network(value) for value in search_networks(network)]
     selected = _network(network) if network is not None else None
     with ThreadPoolExecutor(max_workers=2) as pool:
-        udp = pool.submit(_udp_devices, networks, selected)
-        ssh = pool.submit(_ssh_candidates, networks)
+        udp = pool.submit(copy_context().run, _udp_devices, networks, selected)
+        ssh = pool.submit(copy_context().run, _ssh_candidates, networks)
         candidates = ssh.result()
         try:
             devices = udp.result()

@@ -2,6 +2,8 @@ import smtplib
 import ssl
 
 from django.contrib import messages
+from modem.audit import smtp_fields, trace
+
 from django.core.mail import EmailMessage
 from django.core.mail.backends.smtp import EmailBackend
 from django.http import JsonResponse
@@ -9,6 +11,7 @@ from django.shortcuts import redirect, render
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods
 
+from .audit import event
 from .models import ForwardDelivery, SMTPSettings
 from .smtp_config import smtp_enabled, smtp_values
 from .smtp_forms import SMTPSettingsForm
@@ -63,6 +66,7 @@ def smtp_settings(request):
             )
             messages.success(request, "SMTP settings saved.")
             return redirect("smtp-settings")
+        event("error", "smtp.settings_invalid")
     else:
         form = SMTPSettingsForm(
             initial=initial,
@@ -107,7 +111,7 @@ def smtp_settings(request):
 
 def _send_test_email(config):
     try:
-        with EmailBackend(
+        with trace("smtp.delivery", **smtp_fields(config, purpose="test", recipients=None)), EmailBackend(
             host=config["host"],
             port=config["port"],
             username=config["username"],
@@ -129,8 +133,9 @@ def _send_test_email(config):
                     to=[recipient],
                     connection=connection,
                 )
-                if email.send() != 1:
-                    raise smtplib.SMTPException("Message not accepted")
+                with trace("smtp.message.send", **smtp_fields(config, purpose="test", recipients=recipient)):
+                    if email.send() != 1:
+                        raise smtplib.SMTPException("Message not accepted")
     except smtplib.SMTPAuthenticationError:
         message = "SMTP sign-in failed. Check your username and password or API key."
     except smtplib.SMTPRecipientsRefused:

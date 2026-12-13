@@ -6,6 +6,7 @@ from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.http import is_same_domain
 
+from .audit import event
 from .api_auth import authenticate_request
 from .json_input import load_json
 from .outbound import active_profile, enqueue, get_job, integration_allowed, integration_owner
@@ -139,6 +140,7 @@ def _response(payload, status=200):
 
 
 def _rpc_error(request_id, code, message, data=None):
+    event("error", "mcp.rpc_error", code=code)
     error = {"code": code, "message": message}
     if data is not None:
         error["data"] = data
@@ -157,6 +159,8 @@ def _validate_rpc(value):
 
 
 def _tool_result(result, is_error=False):
+    if is_error:
+        event("error", "mcp.tool_error", status_code=result.get("status", 400))
     return {
         "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
         "structuredContent": result,

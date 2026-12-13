@@ -8,11 +8,12 @@ import time
 from contextlib import ExitStack
 from io import StringIO
 
+from .audit import at_fields, at_rejection, digest, parameterized, trace
 from .balance import BalanceReplyTimeout, balance_pdu, parse_cusd, service_provider_name, ussd_code
 from .lte_statistics import TRAFFIC_COMMAND, parse_traffic_counters, parse_signal_quality
 from .outbound import OutboundError, OutboundSimChanged, OutboundUnknown, submit_pdu
 from .qmi import open_wms
-from .ssh import SSHCommandError, command_deadline, read_command
+from .ssh import MODEL_COMMAND, SSHCommandError, command_deadline, read_command
 
 
 MODEM_DEVICE = "/dev/ttyUSB2"
@@ -26,6 +27,15 @@ _LIST_HEADER = re.compile(r"^\+CMGL:\s*(\d+)\s*,")
 _READ_HEADER = re.compile(r"^\+CMGR:\s*")
 _CHARSET_NAME = r"[A-Z0-9][A-Z0-9_-]{0,19}"
 _UNICODE_CHARSETS = ("UTF-8", "UCS2")
+
+
+RESPONSE_TIMEOUT = 15
+
+
+class ModemResponseFailure(TimeoutError):
+    def __init__(self, *, boot_id=""):
+        super().__init__("The modem did not return a valid AT response.")
+        self.boot_id = boot_id
 
 
 class ModemError(RuntimeError):
@@ -88,7 +98,7 @@ class ModemClient:
         known_hosts: str,
         device: str = MODEM_DEVICE,
         storage: str = SMS_STORAGE,
-        timeout: float = 15,
+        timeout: float = RESPONSE_TIMEOUT,
         *,
         auth_method: str = "key_file",
         password: str = "",
@@ -129,48 +139,15 @@ class ModemClient:
             raise ValueError("Slot must be a nonnegative integer")
         return slot
 
+    @parameterized("modem.session.open", lambda self: {
+        "protocol": "ssh", "endpoint_id": digest(self.host), "port": self.port,
+        "username_id": digest(self.username), "auth_method": self.auth_method,
+        "timeout": self.timeout, "device_id": digest(self.device), "storage": self.storage,
+    })
     def __enter__(self):
-        import paramiko
-
-        ssh = paramiko.SSHClient()
-        self._ssh = ssh
         try:
-            if self.host_keys:
-                inline_keys = parse_host_keys(self.host_keys)
-                for hostname, keytypes in inline_keys.items():
-                    for keytype, key in keytypes.items():
-                        ssh.get_host_keys().add(hostname, keytype, key)
-            else:
-                ssh.load_host_keys(self.known_hosts)
-            ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
-            authentication = (
-                {"password": self.password}
-                if self.auth_method == "password"
-                else {"pkey": parse_private_key(self.private_key)}
-                if self.auth_method == "private_key"
-                else {"key_filename": self.key_filename}
-            )
-            ssh.connect(
-                self.host,
-                port=self.port,
-                username=self.username,
-                look_for_keys=False,
-                allow_agent=False,
-                timeout=self.timeout,
-                auth_timeout=self.timeout,
-                banner_timeout=self.timeout,
-                **authentication,
-            )
-            with command_deadline(ssh, self.timeout) as deadline:
-                channel = ssh.get_transport().open_session(
-                    timeout=max(0.001, deadline - time.monotonic())
-                )
-                self._channel = channel
-                channel.settimeout(max(0.001, deadline - time.monotonic()))
-                channel.set_combine_stderr(True)
-                channel.exec_command(self._remote_script())
-                while self._read_line(deadline) != _READY:
-                    pass
+            self._connect()
+            self._open_port()
             lines = self._request("+CMGF?")
             modes = [re.fullmatch(r"\+CMGF:\s*([01])", line) for line in lines]
             self._original_mode = next((int(match[1]) for match in modes if match), None)
@@ -182,6 +159,61 @@ class ModemClient:
         except Exception:
             self.__exit__(None, None, None)
             raise
+
+    def _connect(self):
+        import paramiko
+
+        ssh = paramiko.SSHClient()
+        self._ssh = ssh
+        if self.host_keys:
+            inline_keys = parse_host_keys(self.host_keys)
+            for hostname, keytypes in inline_keys.items():
+                for keytype, key in keytypes.items():
+                    ssh.get_host_keys().add(hostname, keytype, key)
+        else:
+            ssh.load_host_keys(self.known_hosts)
+        ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+        authentication = (
+            {"password": self.password}
+            if self.auth_method == "password"
+            else {"pkey": parse_private_key(self.private_key)}
+            if self.auth_method == "private_key"
+            else {"key_filename": self.key_filename}
+        )
+        with trace("ssh.connect", protocol="ssh", endpoint_id=digest(self.host),
+                   port=self.port, username_id=digest(self.username),
+                   auth_method=self.auth_method, timeout=self.timeout):
+            ssh.connect(
+                self.host,
+                port=self.port,
+                username=self.username,
+                look_for_keys=False,
+                allow_agent=False,
+                timeout=self.timeout,
+                auth_timeout=self.timeout,
+                banner_timeout=self.timeout,
+                **authentication,
+            )
+
+    def _open_port(self):
+        ssh = self._ssh
+        with command_deadline(ssh, self.timeout) as deadline:
+            channel = ssh.get_transport().open_session(
+                timeout=max(0.001, deadline - time.monotonic())
+            )
+            self._channel = channel
+            channel.settimeout(max(0.001, deadline - time.monotonic()))
+            channel.set_combine_stderr(True)
+            with trace("ssh.serial.start", protocol="ssh", command_type="serial_bridge",
+                       device_id=digest(self.device), timeout=self.timeout):
+                channel.exec_command(self._remote_script())
+                budget = [0]
+                while True:
+                    line = self._read_line(deadline, budget)
+                    if line == _READY:
+                        break
+                    if "LOCK_TIMEOUT" in line or "ermission denied" in line:
+                        raise ModemError("The modem port is unavailable.")
 
     def __exit__(self, exc_type, exc_value, traceback):
         channel = self._channel
@@ -196,13 +228,14 @@ class ModemClient:
                 self._channel = None
             try:
                 if not channel.closed:
-                    channel.sendall("EXIT\n")
-                    channel.shutdown_write()
-                    deadline = time.monotonic() + 2
-                    while time.monotonic() < deadline:
-                        channel.settimeout(max(0.01, deadline - time.monotonic()))
-                        if not channel.recv(4096):
-                            break
+                    with trace("ssh.serial.stop", protocol="ssh", command_type="serial_exit"):
+                        channel.sendall("EXIT\n")
+                        channel.shutdown_write()
+                        deadline = time.monotonic() + 2
+                        while time.monotonic() < deadline:
+                            channel.settimeout(max(0.01, deadline - time.monotonic()))
+                            if not channel.recv(4096):
+                                break
             except Exception:
                 pass
             finally:
@@ -331,24 +364,28 @@ done
         encoding = "utf-8" if line.startswith(b"+CUSD:") else "ascii"
         return line.decode(encoding, errors="replace")
 
+    @parameterized("at.command", lambda self, command: {**at_fields(command), "timeout": self.timeout})
     def _request(self, command: str) -> list[str]:
-        if self._channel is None:
-            raise ModemError("Modem session is closed")
-        deadline = time.monotonic() + self.timeout
-        self._channel.sendall(command + "\n")
-        budget = [0]
-        while self._read_line(deadline, budget) != _BEGIN:
-            pass
-        lines = []
-        while True:
-            line = self._read_line(deadline, budget).strip()
-            if not line or line == "AT" + command:
-                continue
-            if line == "OK":
-                return lines
-            if line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
-                raise ATRejected(line)
-            lines.append(line)
+        try:
+            if self._channel is None:
+                raise ModemError("Modem session is closed")
+            deadline = time.monotonic() + self.timeout
+            self._channel.sendall(command + "\n")
+            budget = [0]
+            while self._read_line(deadline, budget) != _BEGIN:
+                pass
+            lines = []
+            while True:
+                line = self._read_line(deadline, budget).strip()
+                if not line or line == "AT" + command:
+                    continue
+                if line == "OK":
+                    return lines
+                if line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
+                    raise ATRejected(line)
+                lines.append(line)
+        except TimeoutError as error:
+            raise ModemResponseFailure() from error
 
     def phone_numbers(self) -> list[str]:
         """Read subscriber numbers stored on the SIM; return an empty list if absent."""
@@ -559,6 +596,10 @@ done
             supported = set()
         return original, next((name for name in _UNICODE_CHARSETS if name in supported), original)
 
+    @parameterized("at.ussd", lambda self, code, timeout, *, sms_reply=False, on_start=None: {
+        "protocol": "at", "command_type": "+CUSD", "command_id": digest(code),
+        "timeout": timeout, "sms_reply": sms_reply,
+    })
     def _request_ussd(self, code, timeout, *, sms_reply=False, on_start=None):
         original = next((line for line in self._request("+CUSD?")
                          if re.fullmatch(r"\+CUSD:\s*[01]", line)), None)
@@ -596,7 +637,7 @@ done
                     result = parse_cusd(line, charset=charset)
                     received = True
                 elif line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
-                    raise OutboundError("The modem rejected the USSD request.")
+                    raise at_rejection(OutboundError, "The modem rejected the USSD request.", line)
                 if accepted and sms_reply:
                     return None
                 if accepted and received:
@@ -632,6 +673,11 @@ done
                 except Exception:
                     pass
 
+    @parameterized("modem.sms.submit", lambda self, profile, phone, text, *, expected_sim: {
+        "profile": profile if profile in {"at_pdu", "qmi_ims_off", "qmi_ims_on"} else "unknown",
+        "recipient_id": digest(phone), "sim_id": digest(expected_sim), "body_id": digest(text),
+        "payload_bytes": len(text.encode("utf-8")),
+    })
     def send_sms(self, profile, phone, text, *, expected_sim):
         """Submit one message after checking the SIM while the modem lock is held."""
         try:
@@ -652,6 +698,10 @@ done
         except Exception:
             raise OutboundError("Could not prepare the modem for submission.") from None
 
+    @parameterized("at.sms.submit", lambda self, pdu: {
+        "protocol": "at", "command_type": "+CMGS", "payload_id": digest(pdu),
+        "payload_bytes": len(pdu), "timeout": self.timeout,
+    })
     def _send_at(self, pdu):
         deadline = time.monotonic() + self.timeout
         budget = [0]
@@ -665,7 +715,7 @@ done
             if line.strip() == ">":
                 break
             if line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
-                raise OutboundError("The modem rejected the SMS prompt.")
+                raise at_rejection(OutboundError, "The modem rejected the SMS prompt.", line)
         try:
             self._channel.settimeout(self.timeout)
             self._channel.sendall("DATA:" + pdu.hex().upper() + "\n")
@@ -682,8 +732,8 @@ done
                     raise OutboundUnknown("The modem returned no submission reference.")
                 elif line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
                     if reference is not None or line in ("+CMS ERROR: 332", "+CMS ERROR: 500"):
-                        raise OutboundUnknown("The modem could not confirm submission.")
-                    raise OutboundError("The modem rejected the message.")
+                        raise at_rejection(OutboundUnknown, "The modem could not confirm submission.", line)
+                    raise at_rejection(OutboundError, "The modem rejected the message.", line)
         except (OutboundError, OutboundUnknown):
             raise
         except Exception:
@@ -695,7 +745,7 @@ done
         try:
             raw = read_command(
                 self._ssh,
-                "sed -n '/^board.name=/{s/^board.name=//;p;q;}' /etc/board.info | cut -c 1-128",
+                MODEL_COMMAND,
                 timeout=self.timeout,
             )
         except SSHCommandError:

@@ -1,0 +1,43 @@
+{% extends 'inbox/base.html' %}{% load static %}
+{% block title %}Device recovery · UniFi SMS{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'inbox/settings.css' %}">{% endblock %}
+{% block content %}
+<main class="workspace settings-workspace">
+  {% include 'inbox/settings_tabs.html' %}
+  <section class="page-heading">
+    <div><div class="eyebrow">SETTINGS</div><h1>Device recovery</h1>
+      <p class="muted">Automatic recovery is {% if enabled %}on{% else %}off{% endif %}{% if host %} for {{ host }}{% endif %}.</p>
+    </div>
+  </section>
+  {% if messages %}<div class="settings-alert success" role="status">{% for message in messages %}{{ message }}{% endfor %}</div>{% endif %}
+  {% if not device_ready %}<div class="settings-alert notice">Connect a trusted device in <a href="{% url 'device-settings' %}"><u>Device</u></a> to enable recovery.</div>{% endif %}
+  {% if enabled and state.next_check_at %}
+    <div class="settings-alert notice" role="status">
+      Recovery in progress. Failed checks {{ state.failures }} · Reboot attempts {{ state.reboot_attempts }} · Next check {{ state.next_check_at|date:"d.m.Y H:i:s" }} UTC
+    </div>
+  {% endif %}
+  {% if pending %}<p role="status">Reports awaiting email delivery ({{ pending }})</p>{% endif %}
+  <section class="settings-card">
+    <form method="post" novalidate>
+      {% csrf_token %}{{ form.device }}
+      {% if form.errors %}<div class="settings-alert form-errors" role="alert">Settings were not saved.{{ form.non_field_errors }}{{ form.device.errors }}</div>{% endif %}
+      <div class="setting-toggle">
+        <label for="id_enabled">{{ form.enabled }}<span>
+          <strong>Enable automatic reboot over SSH</strong>
+          <small>After a missed hourly check, the service checks twice more at the modem response timeout interval. After three consecutive failures, it verifies the host key and device model and runs <code>/sbin/reboot</code>.</small>
+        </span></label>
+      </div>
+      <div class="settings-alert notice">
+        <strong>Each reboot interrupts LTE connectivity.</strong>
+        The service checks the device after startup. If it still cannot get a status, it retries every five minutes and reboots again after each failed check until the device responds or you turn recovery off.
+      </div>
+      <div class="setting-field">
+        {{ form.recipient.label_tag }}{{ form.recipient }}
+        {% for error in form.recipient.errors %}<span class="field-error" role="alert">{{ error }}</span>{% endfor %}
+        <small>Reports include the check history, reboot time and outcome. The service sends another report when the device responds again. Set up the SMTP server in <a href="{% url 'smtp-settings' %}"><u>Email forwarding</u></a>.</small>
+      </div>
+      <div class="settings-actions"><button type="submit" class="primary">Save settings</button></div>
+    </form>
+  </section>
+</main>
+{% endblock %}

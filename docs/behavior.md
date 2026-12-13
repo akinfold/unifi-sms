@@ -26,7 +26,39 @@ The inbox shows the configured SSH address, the hardware model read from `board.
 
 Select **Update from device** to refresh the model and SIM number, for example after replacing the SIM. The button shows **Updating…** until the worker finishes. A request waits if the worker is importing messages or forwarding email. Number checks use the same modem lock as SMS imports.
 
-If a check fails, the inbox keeps the last saved number and labels it as outdated. A successful empty response clears the previous number. Changing the configured device address or SSH port uses a separate cached result. Reading the number does not change the number stored on the SIM. Model checks run independently of SIM number checks. If the model cannot be read, the inbox keeps its saved value and shows that the update failed.
+If a check fails, the inbox keeps the last saved number and labels it as outdated. Each time you open the inbox with a number or model error, it requests one fresh check or follows the check already in progress. The page updates as soon as the worker returns the result. A balance update has its own schedule and cannot clear a device error.
+
+A successful empty response clears the previous number. Changing the configured device address or SSH port uses a separate cached result. Reading the number does not change the number stored on the SIM. Model checks run independently of SIM number checks. If the model cannot be read, the inbox keeps its saved value and shows that the update failed.
+
+## Automatic device recovery
+
+Automatic recovery is off by default. To enable it, first trust the device in **Settings → Device** and configure an SMTP server and sender in **Settings → Email forwarding**. Open **Settings → Recovery**, enter a report address, select **Enable automatic reboot over SSH**, and save. This setting applies only to the trusted connection. If the connection changes, review the new device before enabling recovery again.
+
+**A reboot interrupts LTE connectivity.** If the hourly check times out or loses the connection, the worker waits one modem response timeout (15 seconds) before each of two more attempts. The worker shares the modem lock with other jobs, so an active job can delay a check. Opening the inbox or selecting **Update from device** cannot add to the failure count. A successful manual check ends recovery.
+
+After three consecutive failures, the worker can run `/sbin/reboot` over SSH. It requires a verified host key, a supported `U-LTE-Pro-EU` board, a matching Linux boot ID, and a timed-out AT status check. A missing SIM number, a failed login, or a busy modem lock cannot authorize a reboot.
+
+The worker checks status two minutes after a restart attempt. A changed boot ID confirms a restart. A valid response to `AT+CMGF?` confirms that the modem responds again. The email report includes a UTC timeline and distinguishes these two results. If the status check fails, the worker sends a failure report and checks again five minutes after the attempt. Each subsequent failed check triggers another restart when the safety checks pass. The cycle continues until the device responds or you turn recovery off. If SSH is unavailable, the worker reports the blocked attempt and retries in five minutes.
+
+The worker sends a recovery report when the device responds. If SMTP fails, reports remain in the database. Delivery retries start after one minute and back off to one hour. **Settings → Recovery** shows how many reports still await delivery. After a process interruption, a retry can deliver the same report twice with the same Message-ID.
+
+## Service logs
+
+Administrators can open **Logs** to follow new events. Select a log, expand a row to inspect the event, or filter the loaded rows by text or request ID. The viewer checks for new rows every two seconds while visible. **Load older events** pauses live updates. **Resume** returns to the live view. The viewer holds up to 500 rows and hides its own read requests by default.
+
+**Download all logs (.zip)** includes three files, each with one JSON object per line, including retained rotations.
+
+| File | Contents |
+| --- | --- |
+| `access.log` | HTTP requests, including REST and MCP, management commands, and background operations |
+| `requests.log` | Outgoing commands and requests to the device, discovery services, SMTP servers, and webhooks |
+| `error.log` | Failed requests, integration errors, worker failures, and application diagnostics |
+
+Each event has an ISO 8601 UTC timestamp, an event ID, and a request ID. Use the `X-Request-ID` response header to trace a request across the logs. The service generates this ID and passes it to queued work. Scheduled jobs get their own IDs.
+
+Logs include routes, methods, status codes, timings, and parameters. The service omits credentials and uses HMAC-SHA-256 fingerprints for sensitive values such as phone numbers, message text, addresses, and unrecognized fields. It fingerprints raw diagnostic messages and records exception types and stack locations. The local fingerprint key stays out of the download. Treat downloaded logs as private operational data.
+
+To bound resource use, the service inspects up to 128 KiB of a request body read by the application, limits nested fields and lists, and shortens oversized records to a summary. Each log rotates at 1 MiB under `DATA_DIR/logs`. Entries expire after seven days. If a log reaches 64 MiB first, the service removes its oldest segments. Copies of the same protected events also go to the container console. The supplied Docker configurations limit Docker's separate JSON logs to seven files of 10 MB each. Existing installations retain their own Docker logging settings until you recreate the container with the updated configuration.
 
 ## LTE statistics
 
@@ -42,7 +74,7 @@ Open **SIM balance → Set up monitoring** and confirm your carrier and plan. A 
 
 The wizard tries one request at a time. SMS tests show the remaining wait time. If the app cannot identify an amount, manual setup lets you specify the currency and the text that precedes it. After the wizard verifies a result, choose a schedule and select **Enable monitoring**. The default interval is six hours for direct USSD and 24 hours for requests with an SMS reply.
 
-The inbox device status shows the last confirmed balance while monitoring is enabled. A failed check leaves this value visible and marks it as outdated. Use **Check now** for an on-demand update or **Change profile** to verify another request. A check against a different SIM suspends monitoring until setup is completed again. Recognized carrier SMS stay in the archive without entering ordinary email and webhook forwarding queues.
+When monitoring is enabled, the inbox shows a separate **SIM balance** card with the last confirmed amount and the time of the balance check. Select the card to open the balance page. A failed check leaves this value visible and marks it as outdated. Use **Check now** for an on-demand update or **Change profile** to verify another request. A check against a different SIM suspends monitoring until setup is completed again. Recognized carrier SMS stay in the archive without entering ordinary email and webhook forwarding queues.
 
 Set a threshold and one or both alert channels under **Edit schedule and alerts**. Email uses the saved SMTP server. SMS alerts require a verified Send SMS profile for the same SIM. Each channel attempts one notification when a confirmed balance reaches or falls below the threshold, and can notify again after the balance recovers and drops back. The balance page shows the outcome for each channel.
 
