@@ -1,18 +1,21 @@
 {% extends 'inbox/base.html' %}{% load static %}{% block content %}
 <main class="workspace">
   <section class="page-heading"><div><div class="eyebrow">MESSAGES</div><h1>Inbox <span class="count" id="count">0</span></h1><p class="muted">SMS messages archived from your LTE device.</p></div><div class="sync-card" role="status"><span class="dot" id="sync-dot"></span><div><strong id="sync-title">Connecting…</strong><small id="sync-detail">Checking importer status</small><small id="sync-time"></small></div></div></section>
-  <section class="device-card" aria-label="Device information">
-    <div class="device-overview"><span class="device-symbol" id="device-symbol" aria-hidden="true"><svg viewBox="0 0 32 40"><rect x="6" y="2" width="20" height="34" rx="5"/><path d="M12 32h8M11 10a7 7 0 0 1 10 0M14 13a3 3 0 0 1 4 0"/><circle cx="16" cy="17" r="1"/></svg></span><div><span class="device-label">Source device</span><strong id="device-model">Checking…</strong><span class="device-caption" id="model-detail">Model reported by device</span></div></div>
-    <div class="device-property"><span class="device-label">Device address</span><strong id="device-address">Checking…</strong><span class="device-caption">Configured SSH host</span></div>
-    <div class="device-property"><span class="device-label">SIM phone number</span><strong id="phone-number">Checking…</strong><span class="device-caption">Read from the SIM</span></div>
-    <div class="device-update"><button type="button" id="refresh-phone" class="quiet" aria-describedby="phone-status" disabled>Update from device</button><small id="phone-time"></small></div>
-    <div class="device-status-row">
+  <div class="inbox-summary">
+    <section class="device-card" aria-label="Device information">
+      <div class="device-overview"><span class="device-symbol" id="device-symbol" aria-hidden="true"><svg viewBox="0 0 32 40"><rect x="6" y="2" width="20" height="34" rx="5"/><path d="M12 32h8M11 10a7 7 0 0 1 10 0M14 13a3 3 0 0 1 4 0"/><circle cx="16" cy="17" r="1"/></svg></span><div><span class="device-label">Source device</span><strong id="device-model">Checking…</strong><span class="device-caption" id="model-detail">Model reported by device</span></div></div>
+      <div class="device-property"><span class="device-label">Device address</span><strong id="device-address">Checking…</strong><span class="device-caption">Configured SSH host</span></div>
+      <div class="device-property"><span class="device-label">SIM phone number</span><strong id="phone-number">Checking…</strong><span class="device-caption">Read from the SIM</span></div>
+      <div class="device-update"><button type="button" id="refresh-phone" class="quiet" aria-describedby="phone-status" disabled>Update from device</button><small id="phone-time"></small></div>
       <div class="device-status" id="phone-status" role="status"><span id="phone-detail">Reading device information</span></div>
-      <a href="{% url 'balance' %}" id="home-balance" class="device-balance" hidden>
-        <span>SIM balance</span><strong id="home-balance-amount"></strong><small id="home-balance-detail"></small>
-      </a>
-    </div>
-  </section>
+    </section>
+    <a href="{% url 'balance' %}" id="home-balance" class="device-balance" hidden>
+      <span class="balance-heading">SIM balance <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></span>
+      <strong id="home-balance-amount"></strong>
+      <span id="home-balance-detail"></span>
+      <small id="home-balance-time"></small>
+    </a>
+  </div>
   <div id="alert" class="alert" role="alert" hidden></div>
   <section class="mailbox" aria-label="SMS archive">
     <div class="toolbar"><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input id="search" type="search" placeholder="Search messages or senders" aria-label="Search messages or senders"></label><label class="filter"><input type="checkbox" id="unread"> Unread only</label><button id="refresh" class="quiet">Refresh</button></div>

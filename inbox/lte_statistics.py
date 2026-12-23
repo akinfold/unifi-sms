@@ -7,6 +7,7 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
+from .audit import event
 from .models import LteDailyTraffic, LteSample, LteSamplingState
 
 
@@ -40,7 +41,8 @@ def _history_start(today):
 def _read_counters(client):
     try:
         counters = client.traffic_counters()
-    except Exception:
+    except Exception as exc:
+        event("error", "statistics.counters_failed", exception=exc)
         return None
     if not isinstance(counters, tuple) or len(counters) != 3:
         return None
@@ -56,7 +58,8 @@ def _read_counters(client):
 def _read_signals(client):
     try:
         signals = client.signal_quality()
-    except Exception:
+    except Exception as exc:
+        event("error", "statistics.signals_failed", exception=exc)
         return {}
     if not isinstance(signals, dict):
         return {}

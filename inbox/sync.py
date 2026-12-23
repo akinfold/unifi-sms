@@ -1,6 +1,5 @@
 import fcntl
 import hashlib
-import logging
 from contextlib import contextmanager
 from datetime import timedelta
 
@@ -9,18 +8,15 @@ from django.db import transaction
 from django.utils import timezone
 from modem.client import ModemClient
 from modem.pdu import decode_pdu
-from . import balance, lte_statistics
+from . import audit, balance, lte_statistics, recovery
 from .connection import get_connection
-from .models import Message, Receipt, SyncStatus
+from .models import DeviceSettings, Message, Receipt, SyncStatus
 from .outbound import connection_id, match_setup_receipt
 from .device import refresh_phone
 from .views import initialized
 from .forwarding import queue_forward
 from .webhooks import queue_webhook
 from .trust import trust_lock
-
-
-logger = logging.getLogger(__name__)
 
 
 def fingerprint(source, pdu):
@@ -103,6 +99,12 @@ def archive(source, slot, pdu, *, device_identity="", sim_identity=""):
         return receipt
 
 
+def recovery_once():
+    with importer_lock() as acquired:
+        if acquired and initialized():
+            recovery.tick()
+
+
 def refresh_phone_once(client_factory=ModemClient):
     if not initialized():
         return
@@ -110,7 +112,8 @@ def refresh_phone_once(client_factory=ModemClient):
         if acquired:
             try:
                 config = get_connection()
-            except ValueError:
+            except ValueError as exc:
+                audit.event("error", "device.invalid_settings", exception=exc)
                 return
             if config.configured:
                 refresh_phone(client_factory, config)
@@ -122,9 +125,8 @@ def _import_messages(client, source, device_identity):
     if device_identity and balance.waiting_for_reply(device_identity):
         try:
             sim_identity, _ = client.balance_identity(include_network=False)
-        except Exception:
-            # An unverified SIM cannot claim balance replies.
-            pass
+        except Exception as exc:
+            audit.event("error", "import.sim_identity_failed", exception=exc)
     present = [fingerprint(source, pdu) for pdu in pdus.values()]
     Receipt.objects.filter(source=source, cleared_at__isnull=True).exclude(
         fingerprint__in=present
@@ -136,10 +138,12 @@ def _import_messages(client, source, device_identity):
                 source, slot, pdu, device_identity=device_identity,
                 sim_identity=sim_identity,
             )
-        except ValueError:
+        except ValueError as exc:
+            audit.event("error", "import.decode_failed", slot=slot, exception=exc)
             rejected += 1
             continue
         if client.read_pdu(slot) != pdu:
+            audit.event("error", "import.slot_changed", slot=slot)
             rejected += 1
             continue
         client.delete(slot)
@@ -150,8 +154,8 @@ def _import_messages(client, source, device_identity):
 def _sample_statistics(client, device_identity):
     try:
         lte_statistics.sample_if_due(client, device_identity)
-    except Exception:
-        logger.warning("Could not save LTE statistics.")
+    except Exception as exc:
+        audit.event("error", "statistics.sample_failed", exception=exc)
 
 
 def sync_once(client_factory=ModemClient):
@@ -159,47 +163,58 @@ def sync_once(client_factory=ModemClient):
         if not acquired:
             return
         state, _ = SyncStatus.objects.get_or_create(pk=1)
-        try:
-            with trust_lock():
-                state.attempted_at = timezone.now()
-                config = get_connection(_locked=True)
-                device_identity = connection_id()
-        except ValueError:
-            state.state = "error"
-            state.detail = "Device connection settings are invalid."
-            state.save()
-            return
-        if not initialized() or not config.configured:
-            state.state = "waiting"
-            state.detail = (
-                "Configure the LTE SSH connection."
-                if initialized()
-                else "Complete administrator setup."
-            )
-            state.save()
-            return
-        state.state, state.detail = "syncing", "Reading the modem."
+        trusted = DeviceSettings.objects.filter(pk=1, trusted_at__isnull=False)
+        if state.attempted_at:
+            trusted = trusted.filter(trusted_at__gt=state.attempted_at)
+        trigger = trusted.values_list("request_id", flat=True).first()
+        with audit.operation("sms.import", request_id=trigger):
+            _sync_locked(state, client_factory)
+
+
+def _sync_locked(state, client_factory):
+    try:
+        with trust_lock():
+            state.attempted_at = timezone.now()
+            config = get_connection(_locked=True)
+            device_identity = connection_id()
+    except ValueError as exc:
+        audit.event("error", "import.invalid_settings", exception=exc)
+        state.state = "error"
+        state.detail = "Device connection settings are invalid."
         state.save()
-        source = hashlib.sha256(
-            f"{config.host}:{config.port}:{config.device}:{config.storage}".encode()
-        ).hexdigest()
-        try:
-            with client_factory(**config.client_kwargs) as client:
-                try:
-                    rejected = _import_messages(client, source, device_identity)
-                finally:
-                    _sample_statistics(client, device_identity)
-            state.state = "warning" if rejected else "ok"
-            state.detail = (
-                f"{rejected} slot(s) retained because decoding or verification failed."
-                if rejected
-                else "Import complete. Archived slots have been cleared."
-            )
-            state.succeeded_at = timezone.now()
-        except Exception:
-            # Transport exceptions can contain modem output or credentials.
-            state.state, state.detail = (
-                "error",
-                "Import failed. Check SSH access, host keys, modem availability, and disk space. Saved messages will be retried.",
-            )
+        return
+    if not initialized() or not config.configured:
+        state.state = "waiting"
+        state.detail = (
+            "Configure the LTE SSH connection."
+            if initialized()
+            else "Complete administrator setup."
+        )
         state.save()
+        return
+    state.state, state.detail = "syncing", "Reading the modem."
+    state.save()
+    source = hashlib.sha256(
+        f"{config.host}:{config.port}:{config.device}:{config.storage}".encode()
+    ).hexdigest()
+    try:
+        with client_factory(**config.client_kwargs) as client:
+            try:
+                rejected = _import_messages(client, source, device_identity)
+            finally:
+                _sample_statistics(client, device_identity)
+        state.state = "warning" if rejected else "ok"
+        state.detail = (
+            f"{rejected} slot(s) retained because decoding or verification failed."
+            if rejected
+            else "Import complete. Archived slots have been cleared."
+        )
+        state.succeeded_at = timezone.now()
+    except Exception as exc:
+        audit.event("error", "import.failed", exception=exc)
+        # Transport exceptions can contain modem output or credentials.
+        state.state, state.detail = (
+            "error",
+            "Import failed. Check SSH access, host keys, modem availability, and disk space. Saved messages will be retried.",
+        )
+    state.save()

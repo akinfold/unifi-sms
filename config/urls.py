@@ -1,12 +1,15 @@
 from django.urls import path
 from django.contrib.auth.views import LogoutView
 from inbox import (
-    api_views, balance_views, connection_views, integration_views, lte_statistics_views,
-    mcp_views, outbound_views, smtp_views, views,
+    api_views, balance_views, connection_views, integration_views, log_views, lte_statistics_views,
+    mcp_views, outbound_views, recovery_views, smtp_views, views,
 )
 
 urlpatterns = [
     path("", views.home, name="home"),
+    path("logs/", log_views.logs, name="logs"),
+    path("logs/entries/", log_views.entries, name="log-entries"),
+    path("logs/download/", log_views.download, name="log-archive"),
     path("statistics/", lte_statistics_views.page, name="lte-statistics"),
     path("statistics/recent/", lte_statistics_views.recent, name="lte-statistics-recent"),
     path("statistics/history/", lte_statistics_views.history, name="lte-statistics-history"),
@@ -18,6 +21,7 @@ urlpatterns = [
     path("send/action/", outbound_views.action, name="outbound-action"),
     path("settings/device/", connection_views.device_settings, name="device-settings"),
     path("api/device/discover/", connection_views.device_discovery, name="device-discovery"),
+    path("settings/recovery/", recovery_views.settings, name="recovery-settings"),
     path("settings/smtp/", smtp_views.smtp_settings, name="smtp-settings"),
     path("settings/integrations/", integration_views.integrations, name="integration-settings"),
     path("settings/webhooks/", integration_views.webhooks, name="webhook-settings"),

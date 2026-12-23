@@ -6,6 +6,7 @@ from django.db import transaction
 from django.utils import timezone
 from modem.client import ModemClient
 
+from . import audit, recovery
 from .connection import get_connection
 from .models import DeviceInfo
 
@@ -93,7 +94,8 @@ def request_phone_refresh():
         now = timezone.now()
         if not refreshing(info) or now - info.attempted_at >= RECOVERY_INTERVAL:
             info.requested_at = now
-            info.save(update_fields=["requested_at"])
+            info.request_id = audit.current_id() or ""
+            info.save(update_fields=["requested_at", "request_id"])
 
 
 def refresh_phone(client_factory=ModemClient, config=None):
@@ -104,31 +106,49 @@ def refresh_phone(client_factory=ModemClient, config=None):
         not info.attempted_at or info.requested_at > info.attempted_at
     )
     interrupted = refreshing(info) and now - info.attempted_at >= RECOVERY_INTERVAL
+    if not requested and recovery.active_for(config):
+        return
     if info.attempted_at and info.model_attempted_at and not requested and not interrupted:
-        if now - info.attempted_at < REFRESH_INTERVAL:
+        if now - (info.scheduled_at or info.attempted_at) < REFRESH_INTERVAL:
             return
+    with audit.operation("device.status_refresh", request_id=info.request_id if requested else None):
+        _read_status(info, config, client_factory, now, automatic=not bool(requested))
+
+
+def _read_status(info, config, client_factory, now, *, automatic):
+    # A page retry must not push the next hourly check into the future.
+    info.scheduled_at = now if automatic else (info.scheduled_at or info.attempted_at or now)
     info.attempted_at = now
     info.model_attempted_at = now
-    info.save(update_fields=["attempted_at", "model_attempted_at"])
+    info.save(update_fields=["scheduled_at", "attempted_at", "model_attempted_at"])
+    error = None
     try:
         with client_factory(**config.client_kwargs) as client:
             try:
                 numbers = client.phone_numbers()
-            except Exception:
+            except Exception as exc:
+                error = exc
                 numbers = None
             try:
                 model = client.device_model()
-            except Exception:
+            except Exception as exc:
+                audit.event("error", "device.model_failed", exception=exc)
                 model = None
-    except Exception:
+    except Exception as exc:
+        error = exc
         numbers = None
         model = None
     now = timezone.now()
     updates = {"completed_at": now, "model_error": model is None}
     if numbers is None:
+        audit.event("error", "device.number_failed", exception=error)
         updates["last_error"] = "Could not read the SIM number. Check the device connection and try again."
     else:
         updates.update(numbers=numbers, checked_at=now, last_error="")
     if model is not None:
         updates["model"] = model
     DeviceInfo.objects.filter(pk=info.pk).update(**updates)
+
+    recovery.observe_status(
+        config, healthy=numbers is not None, error=error, automatic=automatic,
+    )

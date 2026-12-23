@@ -2,12 +2,12 @@ asgiref==3.13.0
 bcrypt==5.0.0
 cffi==2.1.1
 cryptography==50.0.2
-django==5.2.19
+django==5.2.20
 dnspython==2.9.2
 gunicorn==26.2.0
 invoke==3.0.3
 paramiko==5.1.0
 pycparser==3.12
 pynacl==1.6.2
-sqlparse==0.6.0
+sqlparse==0.6.1
 whitenoise==6.12.0

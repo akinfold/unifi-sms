@@ -4,9 +4,24 @@ import threading
 import time
 from contextlib import contextmanager
 
+from .audit import digest, parameterized
+from .lte_statistics import TRAFFIC_COMMAND
+
+MODEL_COMMAND = "sed -n '/^board.name=/{s/^board.name=//;p;q;}' /etc/board.info | cut -c 1-128"
+HOSTNAME_COMMAND = "hostname | cut -c 1-128"
+BOOT_ID_COMMAND = "cat /proc/sys/kernel/random/boot_id"
+_COMMAND_TYPES = {
+    MODEL_COMMAND: "read_model",
+    HOSTNAME_COMMAND: "read_hostname",
+    BOOT_ID_COMMAND: "read_boot_id",
+    TRAFFIC_COMMAND: "read_traffic_counters",
+}
+
 
 class SSHCommandError(ValueError):
-    pass
+    def __init__(self, message="", *, exit_code=None):
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 @contextmanager
@@ -40,6 +55,10 @@ def command_deadline(ssh, timeout):
             raise TimeoutError("SSH command timed out") from None
 
 
+@parameterized("ssh.command", lambda ssh, command, *, timeout, limit=256: {
+    "protocol": "ssh", "command_type": _COMMAND_TYPES.get(command, "custom"),
+    "command_id": digest(command), "timeout": timeout, "response_limit": limit,
+})
 def read_command(ssh, command, *, timeout, limit=256):
     """Return bounded stdout after EOF and exit status arrive before the deadline."""
     with command_deadline(ssh, timeout) as deadline:
@@ -69,8 +88,9 @@ def read_command(ssh, command, *, timeout, limit=256):
                         progress = True
                 if channel.eof_received and not channel.recv_ready() and not channel.recv_stderr_ready():
                     if channel.exit_status_ready():
-                        if channel.recv_exit_status() != 0:
-                            raise SSHCommandError("SSH command failed")
+                        exit_code = channel.recv_exit_status()
+                        if exit_code != 0:
+                            raise SSHCommandError("SSH command failed", exit_code=exit_code)
                         return bytes(output)
                 if channel.closed:
                     raise SSHCommandError("SSH command closed without a complete result")

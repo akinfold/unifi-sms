@@ -24,6 +24,11 @@ services:
     pull_policy: always
     container_name: unifi-sms-app
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "7"
     ports:
       - "10.20.30.10:8098:8000"
     environment:
