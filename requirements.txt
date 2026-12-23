@@ -9,5 +9,5 @@ invoke==3.0.3
 paramiko==5.1.0
 pycparser==3.12
 pynacl==1.6.2
-sqlparse==0.6.0
+sqlparse==0.6.1
 whitenoise==6.12.0
