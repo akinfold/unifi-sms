@@ -5,7 +5,7 @@ import re
 import struct
 
 from .lte_statistics import _METRIC_RANGES
-from .qmi import ProtocolError, _DMS, _NAS, _WMS
+from .qmi import ProtocolError, _DMS, _NAS, _WDS, _WMS, _tlv
 
 
 def operating_mode(wms):
@@ -76,3 +76,28 @@ def signal_quality(wms):
     values = {"rsrp": float(rsrp), "rsrq": float(rsrq), "sinr": snr / 10}
     return {key: value for key, value in values.items()
             if _METRIC_RANGES[key][0] <= value <= _METRIC_RANGES[key][1]}
+
+
+def traffic_counters(wms):
+    """Read current-call WDS byte counters without changing the data connection."""
+    wms.ensure_client(_WDS)
+
+    def connected():
+        status = wms.request(_WDS, 0x0022).get(1, b"")
+        if status not in (b"\1", b"\2", b"\3", b"\4"):
+            raise ProtocolError("Invalid WDS packet service status")
+        return status == b"\2"
+
+    if not connected():
+        return None
+    # Request current RX/TX bytes only; last-call TLVs describe a different call.
+    fields = wms.request(_WDS, 0x0024, _tlv(1, struct.pack("<I", 0xC0)))
+    rx, tx = fields.get(0x1A, b""), fields.get(0x19, b"")
+    if len(rx) != 8 or len(tx) != 8:
+        raise ProtocolError("Missing WDS byte counters")
+    rx, tx = int.from_bytes(rx, "little"), int.from_bytes(tx, "little")
+    if max(rx, tx) == 2**64 - 1:
+        raise ProtocolError("Unavailable WDS byte counters")
+    if not connected():
+        return None
+    return "qmi-wds:/dev/cdc-wdm0:64", rx, tx

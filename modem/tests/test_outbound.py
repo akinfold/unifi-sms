@@ -37,7 +37,7 @@ class SubmissionTests(unittest.TestCase):
         self.client = ModemClient("example.invalid", 22, "sms", "key", "known_hosts")
 
     def setup_session(self, *responses):
-        self.client._at_sms_ready = True
+        self.client._at_sms_storage = "SM"
         data = b"".join(b"__UNIFI_SMS_BEGIN__\n" + response for response in responses)
         self.client._channel = FakeChannel(data)
         return self.client._channel

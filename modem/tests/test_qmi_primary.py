@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from unittest.mock import Mock, call, patch
 
 from modem.balance import BalanceReplyTimeout
-from modem.client import ModemClient, ModemDualResponseFailure, ModemError, ModemResponseFailure
+from modem.client import ATRejected, ModemClient, ModemDualResponseFailure, ModemError, ModemResponseFailure
 from modem.outbound import OutboundUnknown
 from modem.qmi import ProtocolError, Rejected, ResponseTimeout, WMS
 from modem.recovery import DeviceRecoveryClient
@@ -77,6 +77,79 @@ class PrimaryTests(unittest.TestCase):
         self.at.side_effect = [["+CMGF: 0"], [], [], ["+CMGL: 4,1,,2", "0001"]]
         self.assertEqual(self.client.list_pdus(), {4: "0001"})
         self.assertEqual(self.client.phone_numbers(), [PHONE])
+
+    def test_each_storage_uses_its_own_interface_even_with_the_same_slot_number(self):
+        pdu = {1: b"\0\6\2\0\0\1"}
+        self.wms.request.side_effect = [
+            {1: struct.pack("<IIB", 1, 4, 0)}, {1: bytes(4)}, pdu,
+            Rejected(71), pdu, pdu, {},
+        ]
+        self.at.side_effect = [
+            ["+CMGF: 0"], [], [], ["+CMGL: 4,1,,2", "0002"], ["+CMGR: 1,,2", "0002"], [],
+        ]
+        memory = self.client.sms_storage("ME")
+        self.assertEqual(self.client.list_pdus(), {4: "0001"})
+        self.assertEqual(memory.list_pdus(), {4: "0002"})
+        self.assertEqual(self.client.read_pdu(4), "0001")
+        self.client.delete(4)
+        self.assertEqual(self.wms.request.call_args.args,
+                         (5, 0x24, bytes.fromhex("010100001004000400000012010001")))
+        self.assertEqual(memory.read_pdu(4), "0002")
+        memory.delete(4)
+        self.assertEqual(self.at.call_args_list, [
+            call("+CMGF?"), call("+CMGF=0"), call('+CPMS="ME"'), call("+CMGL=4"),
+            call("+CMGR=4"), call("+CMGD=4"),
+        ])
+
+    def test_at_slot_verification_expires_when_selecting_another_store(self):
+        self.wms.request.side_effect = Rejected(71)
+        self.at.side_effect = [
+            ["+CMGF: 0"], [], [], ["+CMGL: 4,1,,2", "0001"], ["+CMGR: 1,,2", "0001"],
+            [], ["+CMGL: 4,0,,2", "0002"], ["+CMGR: 1,,2", "0002"], [], [],
+        ]
+        memory = self.client.sms_storage("ME")
+        self.assertEqual(self.client.list_pdus(), {4: "0001"})
+        self.assertEqual(self.client.read_pdu(4), "0001")
+        self.assertEqual(memory.list_pdus(), {4: "0002"})
+        self.assertEqual(memory.read_pdu(4), "0002")
+        with self.assertRaises(ModemError):
+            self.client.delete(4)
+        memory.delete(4)
+        self.client._prepare_at_sms("SM")
+        with self.assertRaises(ModemError):
+            self.client.delete(4)
+        self.assertEqual(self.at.call_args_list, [
+            call("+CMGF?"), call("+CMGF=0"), call('+CPMS="SM"'), call("+CMGL=4"),
+            call("+CMGR=4"), call('+CPMS="ME"'), call("+CMGL=4"), call("+CMGR=4"),
+            call("+CMGD=4"), call('+CPMS="SM"'),
+        ])
+
+    def test_at_listing_ignores_outgoing_slots_and_checks_received_status_again(self):
+        self.wms.request.side_effect = Rejected(71)
+        self.at.side_effect = [
+            ["+CMGF: 0"], [], [],
+            ["+CMGL: 2,2,,2", "0001", "+CMGL: 3,3,,2", "0002", "+CMGL: 4,0,,2", "0003"],
+            ["+CMGR: 3,,2", "0003"], ["+CMGR: 1,,2", "+CMGR: 1,,2", "0003"],
+        ]
+        memory = self.client.sms_storage("ME")
+        self.assertEqual(memory.list_pdus(), {4: "0003"})
+        for _ in range(2):
+            with self.assertRaises(ModemError):
+                memory.read_pdu(4)
+            with self.assertRaises(ModemError):
+                memory.delete(4)
+        self.assertNotIn(call("+CMGD=4"), self.at.call_args_list)
+
+    def test_rejected_at_pdu_mode_must_be_set_before_scanning_another_store(self):
+        self.wms.request.side_effect = Rejected(71)
+        self.at.side_effect = [
+            ["+CMGF: 1"], ATRejected("ERROR"), ["+CMGF: 1"], [], [], [],
+        ]
+        with self.assertRaises(ATRejected):
+            self.client.list_pdus()
+        self.assertEqual(self.client.sms_storage("ME").list_pdus(), {})
+        self.assertEqual(self.at.call_args_list.count(call("+CMGF=0")), 2)
+        self.assertNotIn(call('+CPMS="SM"'), self.at.call_args_list)
 
     def test_closed_proxy_allows_at_but_incomplete_at_listing_cannot_authorize_deletion(self):
         self.wms.request.side_effect = EOFError()

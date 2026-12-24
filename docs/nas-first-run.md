@@ -73,7 +73,7 @@ Compare the `SHA256:...` value for the key type displayed in UniFi SMS. Debug Co
 
 If you already have independently verified SSH access from a trusted workstation, run the same command in that LTE Pro SSH session instead. Accepting an unknown key in a new SSH session does not verify the wizard's fingerprint. Continue only when the expected fingerprint matches.
 
-Before selecting **Trust device and start imports**, understand that imports start automatically after approval: each SMS segment is saved to the NAS archive before its device slot is deleted. This frees space on the device, so the NAS archive and its backups become the retained copy. Keep any other importer for this device stopped. Select the button once you have verified the identity and accepted this behavior.
+Selecting **Trust device and start imports** starts automatic imports from the SIM and modem memory. The worker saves each received segment to the NAS archive and checks the original again before clearing its slot. This frees space on the device, so the NAS archive and its backups become the retained copy. Keep any other importer for this device stopped. Select the button once you have verified the identity and accepted this behavior.
 
 After approval, the application stores the host key in `/data/known_hosts` and checks it on subsequent connections. You do not have to supply a `known_hosts` file. If the key later changes, verify the reason before trusting a replacement. A connection check expires after ten minutes; repeat it if needed.
 

@@ -18,7 +18,7 @@ Device passwords and private keys are encrypted in SQLite using the persistent a
 
 A connection check expires after ten minutes. Changing credentials requires another check. The active connection stays in use until a replacement is checked and trusted. Canceling the wizard discards its draft; drafts expire after 24 hours.
 
-Device and SMTP configuration comes from the web interface. Legacy `LTE_*` and `SMTP_*` environment variables are ignored. Modem serial-device and SMS-storage choices are fixed internally rather than exposed as settings.
+Device and SMTP configuration comes from the web interface. Legacy `LTE_*` and `SMTP_*` environment variables are ignored. The worker uses a fixed serial device and scans both SMS storage areas automatically.
 
 ## Device information
 
@@ -62,7 +62,11 @@ To bound resource use, the service inspects up to 128 KiB of a request body read
 
 ## LTE statistics
 
-Open **LTE statistics** to view mobile data, transfer rates, and signal quality for the last 24 hours, 7 days, or 30 days. The worker reads LTE signal measurements over QMI with AT as a fallback. It samples the modem while it polls for SMS. Transfer rates show observed traffic and do not run a speed test. Select RSRP, RSRQ, or SINR to see how reception, signal quality, or interference changed. Hover over the chart or focus it and use the arrow keys to inspect an interval.
+Open **LTE statistics** to view mobile data, transfer rates, and signal quality for the last 24 hours, 7 days, or 30 days. During SMS polling, the worker samples the modem up to once a minute. Transfer rates show observed traffic and do not run a speed test. Select RSRP, RSRQ, or SINR to see how reception, signal quality, or interference changed. Hover over the chart or focus it and use the arrow keys to inspect an interval.
+
+The worker reads RSRP, RSRQ, and SINR from the QMI Network Access Service (NAS). It uses AT if the QMI read fails. For traffic, it checks that the data connection is active before and after reading the current session’s received and transmitted byte counts from the QMI Wireless Data Service (WDS). If those counters are unavailable, it tries the device’s network interface counters over SSH.
+
+When the counter source changes or a WDS counter decreases, the worker takes a new baseline. It also starts a new interval after a missing WDS reading or a gap longer than five minutes. These intervals contribute no traffic estimate. A reconnect between successful polls can go undetected if the new counters already exceed the previous values.
 
 In **Traffic history**, select an inclusive UTC date range and group the data by day or month. The download and upload totals include measured intervals within the selected dates. Missing measurements appear as gaps. History starts when the worker collects its first valid counter interval.
 
@@ -96,7 +100,9 @@ Successful recipients are recorded separately, so a retry after a partial failur
 
 ## SMS import and deletion
 
-The worker first requests received SMS through QMI WMS, the modem's messaging service. It reads the configured storage only, either SIM (`SM`) or device memory (`ME`). If QMI is unavailable or rejects a request before the scan returns any slots, the worker can start a fresh scan with `AT+CPMS` and `AT+CMGL=4`. A malformed QMI listing stops the import. The worker keeps the same interface throughout verification and deletion because slot numbers can differ between interfaces.
+Each scan reads received SMS from the SIM (`SM`) and then from the modem’s internal memory (`ME`) under the same device lock. The worker asks QMI WMS, the modem’s messaging service, for read and unread messages in each store. Sent messages and drafts stay on the device.
+
+If QMI is unavailable or rejects a request before the worker gets a usable list for a store, the worker can scan that store through AT. A malformed QMI listing stops that store’s scan. The worker verifies and deletes each copy through the same interface and in the same store that reported it. Slot numbers can overlap across stores and differ between QMI and AT.
 
 Text decoding covers GSM-7, its standard extension alphabet, UCS-2, numeric and alphanumeric senders, and multipart headers with 8-bit or 16-bit references.
 
@@ -104,11 +110,11 @@ Each segment is committed to SQLite with its original PDU before any deletion. T
 
 If reading, decoding, verification, or saving fails, the affected slot is retained. A deletion failure leaves the archive intact and is retried on the next scan. A scan also reconciles archived segments that have already disappeared from the device. Unsupported binary messages, compressed messages, language-shift headers, and malformed PDUs remain on the device and produce a warning in the inbox.
 
-Multipart segments are grouped by device, sender, reference, part count, and a 24-hour timestamp window. Missing parts are shown explicitly. Reference reuse within that window can be ambiguous; original PDUs are retained with the archive. Exact repeated PDUs are deduplicated.
+Multipart segments are grouped by device, sender, reference, part count, and a 24-hour timestamp window. Missing parts are shown explicitly. Reference reuse within that window can be ambiguous; original PDUs are retained with the archive. Parts can arrive in either store. If several incomplete messages match a part, the worker leaves that part on the device. Identical PDUs share one archived message and one set of forwarding jobs. Each store has its own cleanup receipt, even when both copies use the same slot number.
 
 Deleting messages in the web interface removes their archive content. This action is blocked while any segment still awaits confirmed device cleanup. Minimal fingerprint receipts remain to prevent deleted messages from reappearing after a replay; they contain no message text after deletion. SQLite deletion is not forensic erasure of database pages or backups.
 
-Only one service instance should own the database volume. Avoid running another SMS reader or deletion tool against the modem at the same time: external tools and firmware do not honor the service's lock. The modem checks and deletes a slot in separate operations. QMI scans leave the serial port untouched. An AT scan restores the original text/PDU mode and serial settings when the session closes. The selected AT storage remains configured on the device.
+Only one service instance should own the database volume. Avoid running another SMS reader or deletion tool against the modem at the same time: external tools and firmware do not honor the service's lock. The modem checks and deletes a slot in separate operations. QMI scans leave the serial port untouched. An AT scan restores the original text/PDU mode and serial settings when the session closes. The last storage selected for AT reads and deletions remains selected after the scan.
 
 ## Health and recovery
 

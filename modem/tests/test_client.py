@@ -28,7 +28,8 @@ class ClientTests(unittest.TestCase):
     def client(self):
         client = ModemClient("example.invalid", 22, "user", "key", "known_hosts")
         # These parser tests start with a selected AT storage.
-        client._at_storage = client._at_sms_ready = True
+        client._at_sms_storage = "SM"
+        client.sms_storage("SM")._at_storage = True
         return client
 
     def test_fragmented_cmgl_with_echo_and_urc(self):
@@ -39,6 +40,24 @@ class ClientTests(unittest.TestCase):
         )
         self.assertEqual(client.list_pdus(), {0: "001122", 2: "AABBCC"})
         self.assertEqual(client._channel.sent, ["+CMGL=4\n"])
+
+    def test_unanswered_at_delete_blocks_a_second_storage_on_the_same_channel(self):
+        client = self.client()
+        client._channel = FakeChannel(
+            b"__UNIFI_SMS_BEGIN__\n+CMGL: 4,1,,2\n0001\nOK\n"
+            b"__UNIFI_SMS_BEGIN__\n+CMGR: 1,,2\n0001\nOK\n"
+            b"__UNIFI_SMS_BEGIN__\n"
+        )
+        self.assertEqual(client.list_pdus(), {4: "0001"})
+        self.assertEqual(client.read_pdu(4), "0001")
+        with patch.object(client, "_read_line", side_effect=["__UNIFI_SMS_BEGIN__", TimeoutError()]):
+            with self.assertRaises(TimeoutError):
+                client.delete(4)
+        with self.assertRaisesRegex(ModemError, "did not finish"):
+            client.sms_storage("ME").list_pdus()
+        with self.assertRaises(ModemError):
+            client.delete(4)
+        self.assertEqual(client._channel.sent, ["+CMGL=4\n", "+CMGR=4\n", "+CMGD=4\n"])
 
     def test_cnum_reads_normalizes_and_deduplicates_numbers(self):
         client = self.client()

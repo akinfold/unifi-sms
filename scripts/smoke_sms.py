@@ -36,6 +36,8 @@ from inbox.models import (
     DeviceSettings,
     ForwardDelivery,
     Installation,
+    LteSample,
+    LteSamplingState,
     Message,
     Receipt,
     SMTPSettings,
@@ -199,7 +201,7 @@ class SshServer(paramiko.ServerInterface):
 
 
 class FakeModem:
-    def __init__(self, private_key, *, host_key=None, port=0, username="smoke-device"):
+    def __init__(self, private_key, *, host_key=None, port=0, username="smoke-device", dual_storage=True):
         self.private_key = private_key
         self.username = username
         self.host_key = host_key or paramiko.RSAKey.generate(2048)
@@ -208,9 +210,16 @@ class FakeModem:
         self.listener.listen(8)
         self.listener.settimeout(0.5)
         self.port = self.listener.getsockname()[1]
-        self.slots = {7: PDU}
+        self.slots = {(storage, 7): PDU for storage in (("SM", "ME") if dual_storage else ("SM",))}
         self.qmi = False
-        self.qmi_reads = 0
+        self.qmi_reads = {"SM": 0, "ME": 0}
+        self.connections = 0
+        self.modem_sessions = 0
+        self.qmi_attempts = 0
+        self.events = []
+        self.scan_sessions = []
+        self.at_reads = {"SM": 0, "ME": 0}
+        self.deleted = []
         self.commands = []
         self.errors = []
         self.delete_callbacks = 0
@@ -229,6 +238,7 @@ class FakeModem:
             threading.Thread(target=self.handle_connection, args=(sock,), daemon=True).start()
 
     def handle_connection(self, sock):
+        self.connections += 1
         transport = paramiko.Transport(sock)
         transport.add_server_key(self.host_key)
         interface = SshServer(self.private_key, self.username)
@@ -258,6 +268,8 @@ class FakeModem:
                 channel.close()
             elif "/tmp/unifi-sms-qmi." in command:
                 # Consume the helper without executing a MIPS binary on the test host.
+                self.qmi_attempts += 1
+                self.events.append(("qmi", None))
                 length = int(re.search(r"head -c ([0-9]+)", command)[1])
                 channel.settimeout(15)
                 while length:
@@ -272,6 +284,9 @@ class FakeModem:
             elif "/sys/class/usbmisc/cdc-wdm0/device/net" in command:
                 channel.send_exit_status(1)
             else:
+                check("lock=/tmp/unifi-sms-modem.lock" in command and 'mkdir "$lock"' in command,
+                      "Modem session did not acquire the shared lock")
+                self.modem_sessions += 1
                 self.serve_modem_channel(channel)
         except Exception as error:
             if not self.stop_event.is_set():
@@ -298,14 +313,17 @@ class FakeModem:
             flags, tx, message, length = struct.unpack_from(layout, raw)
             fields = raw[struct.calcsize(layout):]
             check(not flags and length == len(fields), "Invalid QMI request")
-            value = self.qmi_value(service, message, fields)
+            value = self.qmi_value(service, message, fields, channel)
             result = bytes.fromhex("02040000000000")
             if value is not None:
-                result += struct.pack("<BH", 1, len(value)) + value
+                result += (b"".join(struct.pack("<BH", kind, len(item)) + item
+                                   for kind, item in value.items())
+                           if isinstance(value, dict)
+                           else struct.pack("<BH", 1, len(value)) + value)
             body = struct.pack(layout, 2 if service else 1, tx, message, len(result)) + result
             channel.sendall(struct.pack("<BHBBB", 1, len(body) + 5, 128, service, cid) + body)
 
-    def qmi_value(self, service, message, fields):
+    def qmi_value(self, service, message, fields, channel):
         if service == 0:
             if message == 0x22:
                 return bytes([fields[-1], 7])
@@ -314,26 +332,42 @@ class FakeModem:
         if (service, message) == (2, 0x24):
             return b"15550001111"
         if (service, message) == (3, 0x24):
-            return b"\x01\x00\x02\x02\x01\x08"
+            return b"\x01\x00\x01\x02\x01\x08"
+        if (service, message) == (3, 0x4F):
+            return {0x14: struct.pack("<bbhh", -60, -8, -99, 135)}
+        if (service, message) == (1, 0x22):
+            return b"\x02"
+        if (service, message) == (1, 0x24):
+            check(fields == bytes.fromhex("010400c0000000"), "Unexpected WDS counter mask")
+            return {0x19: struct.pack("<Q", 123456), 0x1A: struct.pack("<Q", 654321)}
         check(service == 5, "Unexpected QMI service")
         if message == 0x33:
             return bytes(2)
+        check(len(fields) >= 4 and fields[3] in (0, 1), "Unexpected WMS storage")
+        storage = ("SM", "ME")[fields[3]]
+        key = (storage, 7)
         if message == 0x31:
-            check(fields.hex() in ("010100001101000012010001", "010100001101000112010001"),
-                  "Unexpected storage or message filter")
-            if self.slots and fields[7] == 1:
+            check(fields == bytes.fromhex(f"010100{fields[3]:02x}110100{fields[7]:02x}12010001")
+                  and fields[7] in (0, 1), "Unexpected storage or message filter")
+            if fields[7] == 0:
+                self.events.append(("scan", storage))
+                self.scan_sessions.append((id(channel.get_transport()), self.modem_sessions))
+            if key in self.slots and fields[7] == 1:
                 return struct.pack("<IIB", 1, 7, 1)
             return bytes(4)
         if message == 0x22:
-            check(fields.hex() == "010500000700000010010001", "Unexpected read slot")
-            self.qmi_reads += 1
-            pdu = bytes.fromhex(self.slots[7])
+            check(fields == bytes.fromhex(f"010500{fields[3]:02x}0700000010010001"),
+                  "Unexpected read slot")
+            self.qmi_reads[storage] += 1
+            pdu = bytes.fromhex(self.slots[key])
             return struct.pack("<BBH", 1, 6, len(pdu)) + pdu
-        check(message == 0x24 and fields.hex() == "010100001004000700000012010001",
-              "Expected an indexed deletion of one verified slot")
-        check(self.qmi_reads >= 2, "Slot was not reread before deletion")
+        check(message == 0x24
+              and fields == bytes.fromhex(f"010100{fields[3]:02x}1004000700000012010001"),
+              "Expected an indexed deletion of one verified storage slot")
+        check(self.qmi_reads[storage] >= 2, "Storage slot was not reread before deletion")
         self.before_delete(7)
-        del self.slots[7]
+        del self.slots[key]
+        self.deleted.append(key)
         self.delete_callbacks += 1
         return None
 
@@ -341,6 +375,7 @@ class FakeModem:
         channel.settimeout(15)
         channel.sendall(b"__UNIFI_SMS_READY__\n")
         pending = b""
+        storage = None
         try:
             while True:
                 data = channel.recv(4096)
@@ -357,7 +392,12 @@ class FakeModem:
                     self.commands.append(command)
                     if command == "+CMGF?":
                         response = ["+CMGF: 1"]
-                    elif command in ("+CMGF=0", "+CMGF=1", '+CPMS="SM"'):
+                    elif command in ('+CPMS="SM"', '+CPMS="ME"'):
+                        storage = command[7:9]
+                        self.events.append(("scan", storage))
+                        self.scan_sessions.append((id(channel.get_transport()), self.modem_sessions))
+                        response = []
+                    elif command in ("+CMGF=0", "+CMGF=1"):
                         response = []
                     elif command == "!GSTATUS?":
                         response = ["System mode: LTE  PS state: Detached"]
@@ -366,20 +406,25 @@ class FakeModem:
                     elif command == "+CMGL=4":
                         response = [
                             line
-                            for slot, pdu in sorted(self.slots.items())
+                            for (memory, slot), pdu in sorted(self.slots.items())
+                            if memory == storage
                             for line in (f"+CMGL: {slot},1,,{len(pdu) // 2 - 1}", pdu)
                         ]
                     elif command.startswith("+CMGR="):
                         slot = int(command.split("=", 1)[1])
+                        self.at_reads[storage] += 1
                         response = (
-                            [f"+CMGR: 1,,{len(self.slots[slot]) // 2 - 1}", self.slots[slot]]
-                            if slot in self.slots
+                            [f"+CMGR: 1,,{len(self.slots[(storage, slot)]) // 2 - 1}", self.slots[(storage, slot)]]
+                            if (storage, slot) in self.slots
                             else ["+CMS ERROR: 321"]
                         )
                     elif command.startswith("+CMGD="):
                         slot = int(command.split("=", 1)[1])
+                        check(self.at_reads[storage] >= 1,
+                              "Storage slot was not reread before deletion")
                         self.before_delete(slot)
-                        del self.slots[slot]
+                        del self.slots[(storage, slot)]
+                        self.deleted.append((storage, slot))
                         self.delete_callbacks += 1
                         response = []
                     else:
@@ -408,7 +453,7 @@ class FakeModem:
                     "SELECT id, sender, received_at, text, total_parts, saved_parts FROM inbox_message"
                 ).fetchall()
                 receipt = db.execute(
-                    "SELECT message_id, pdu, slot, cleared_at FROM inbox_receipt"
+                    "SELECT message_id, pdu, slot, cleared_at FROM inbox_receipt ORDER BY id"
                 ).fetchall()
                 delivery = db.execute(
                     "SELECT message_id, sent_at, attempts FROM inbox_forwarddelivery"
@@ -425,11 +470,10 @@ class FakeModem:
                 "Committed SMS fields did not match the synthetic PDU",
             )
             check(
-                len(receipt) == 1
-                and receipt[0][0] == row[0]
-                and receipt[0][1] == PDU
-                and receipt[0][2] == slot
-                and receipt[0][3] is None,
+                len(receipt) == self.delete_callbacks + 1
+                and all(item[:3] == (row[0], PDU, slot) for item in receipt)
+                and receipt[-1][3] is None
+                and all(item[3] is not None for item in receipt[:-1]),
                 "Receipt and original PDU were not durable before deletion",
             )
             check(
@@ -522,15 +566,31 @@ def main():
             },
         )
         worker()
+        check(len(fake.scan_sessions) == 2
+              and fake.scan_sessions[0] == fake.scan_sessions[1]
+              and fake.scan_sessions[0][1] == 1,
+              "Dual inbox import did not use one SSH connection and locked modem session")
+        check(fake.events[:3] == [("qmi", None), ("scan", "SM"), ("scan", "ME")],
+              "Import did not try QMI first and scan SM then ME")
+        check(fake.deleted == [("SM", 7), ("ME", 7)],
+              "Import did not delete both storage-specific copies")
         check(
             not fake.errors, f"Synthetic SSH/modem server reported a protocol error: {fake.errors}"
         )
         check(
-            fake.delete_callbacks == 1 and not fake.slots,
-            "The validated modem slot was not deleted exactly once",
+            fake.delete_callbacks == 2 and not fake.slots,
+            "Both validated storage slots were not deleted exactly once",
         )
         if fake.qmi:
-            check(not fake.commands and fake.qmi_reads >= 2, "QMI import issued AT commands")
+            check(not fake.commands and all(reads >= 2 for reads in fake.qmi_reads.values()), "QMI import issued AT commands")
+            baseline = LteSamplingState.objects.get(pk=1)
+            check(baseline.counter_source.startswith("qmi:")
+                  and (baseline.rx_counter, baseline.tx_counter) == ("654321", "123456"),
+                  "The worker did not save the QMI WDS byte counters")
+            sample = LteSample.objects.get()
+            check((sample.rsrp, sample.rsrq, sample.sinr) == (-99, -8, 13.5),
+                  "The worker did not save the QMI NAS signal measurements")
+            print("PASS: QMI WDS traffic counters and NAS signal measurements reached SQLite", flush=True)
         else:
             check(
                 fake.commands.index("+CMGR=7") < fake.commands.index("+CMGD=7"),
@@ -539,16 +599,16 @@ def main():
         sync = SyncStatus.objects.get(pk=1)
         check(sync.state == "ok" and sync.succeeded_at is not None, "Sync did not report success")
         check(
-            Message.objects.count()
-            == Receipt.objects.count()
-            == ForwardDelivery.objects.count()
-            == 1,
+            Message.objects.count() == ForwardDelivery.objects.count() == 1
+            and Receipt.objects.count() == 2,
             "The first worker run did not archive exactly one SMS and delivery",
         )
-        receipt = Receipt.objects.get()
+        receipts = list(Receipt.objects.order_by("id"))
+        check(len({item.source for item in receipts}) == 2,
+              "Both memories did not preserve distinct receipt sources")
         delivery = ForwardDelivery.objects.get()
         check(
-            receipt.cleared_at is not None and receipt.pdu == PDU,
+            all(item.cleared_at is not None and item.pdu == PDU for item in receipts),
             "Receipt was not marked cleared with its original PDU",
         )
         check(
@@ -564,12 +624,12 @@ def main():
         ForwardDelivery.objects.update(next_attempt_at=django_timezone.now())
         worker()
         check(
-            not fake.errors and fake.delete_callbacks == 1 and not fake.slots,
+            not fake.errors and fake.delete_callbacks == 2 and not fake.slots,
             "Retry repeated modem deletion or broke the SSH protocol",
         )
         check(
             Message.objects.count() == 1
-            and Receipt.objects.count() == 1
+            and Receipt.objects.count() == 2
             and ForwardDelivery.objects.count() == 1,
             "Retry created duplicate records",
         )
@@ -603,7 +663,7 @@ def main():
             "Email body omitted the sender, received timestamp, or full Unicode SMS",
         )
         check(
-            receipt.cleared_at <= sent_at,
+            all(item.cleared_at <= sent_at for item in receipts),
             "SMS was forwarded before the modem slot was durably cleared",
         )
         print(
@@ -612,15 +672,15 @@ def main():
         )
 
         worker()
-        check(fake.delete_callbacks == 1, "No-op worker deleted a modem slot again")
+        check(fake.delete_callbacks == 2, "No-op worker deleted a modem slot again")
         if fake.qmi:
             check(not fake.commands, "QMI repeat scan issued AT commands")
-            print("PASS: QMI verified the archived PDU and deleted one slot without AT", flush=True)
+            print("PASS: QMI verified both archived storage copies and deleted both slots without AT", flush=True)
         else:
-            check(fake.commands.count("+CMGD=7") == 1, "Unexpected AT deletion count")
+            check(fake.commands.count("+CMGD=7") == 2, "Unexpected AT deletion count")
         check(
             Message.objects.count() == 1
-            and Receipt.objects.count() == 1
+            and Receipt.objects.count() == 2
             and ForwardDelivery.objects.count() == 1,
             "No-op worker created duplicate database rows",
         )
@@ -634,6 +694,12 @@ def main():
                 "SQLite integrity check failed",
             )
         check(not fake.errors and not fake.slots, "Fake modem retained a slot or recorded an error")
+        check(len(fake.scan_sessions) == 6
+              and all(fake.scan_sessions[index] == fake.scan_sessions[index + 1]
+                      for index in (0, 2, 4)),
+              "Repeat dual inbox scans did not share one locked SSH modem session")
+        check([storage for kind, storage in fake.events if kind == "scan"]
+              == ["SM", "ME"] * 3, "Repeat worker did not scan both memories in order")
         print(
             "PASS: repeat worker is idempotent; database integrity and all final state checks passed",
             flush=True,

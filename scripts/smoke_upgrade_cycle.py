@@ -55,7 +55,7 @@ class UpgradeModem(FakeModem):
 
 device = DeviceSettings.objects.get(pk=1)
 key = paramiko.RSAKey.from_private_key(io.StringIO(decrypt_secret(device.private_key)))
-fake = UpgradeModem(key, host_key=key, port=65534, username="upgrade-device")
+fake = UpgradeModem(key, host_key=key, port=65534, username="upgrade-device", dual_storage=False)
 smtp_ready, smtp_release = threading.Event(), threading.Event()
 smtp = SmtpServer(port=65533, credentials=("upgrade-smtp", "synthetic-smtp-password"),
                   greeting_gate=(smtp_ready, smtp_release))

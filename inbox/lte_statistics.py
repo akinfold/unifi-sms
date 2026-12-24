@@ -52,7 +52,10 @@ def _read_counters(client):
     width = 32 if source.endswith(":32") else 64
     if not all(type(value) is int and 0 <= value < 2**width for value in (rx, tx)):
         return None
-    return hashlib.sha256(source.encode()).hexdigest(), width, rx, tx
+    fingerprint = hashlib.sha256(source.encode()).hexdigest()
+    if source.startswith("qmi-wds:"):
+        fingerprint = "qmi:" + fingerprint[:60]
+    return fingerprint, width, rx, tx
 
 
 def _read_signals(client):
@@ -122,7 +125,9 @@ def _update_counters(state, observed_at, counters):
     pair = {}
     if start is not None and state.counter_source == source:
         elapsed = observed_at - start
-        deltas = _counter_deltas(state, rx, tx, width, elapsed)
+        # These WDS reads supply no call identifier. A long gap may hide a replacement call.
+        continuous = not source.startswith("qmi:") or elapsed <= MAX_RATE_INTERVAL
+        deltas = _counter_deltas(state, rx, tx, width, elapsed) if continuous else None
         if deltas is not None:
             rx_delta, tx_delta = deltas
             _record_daily(start, observed_at, rx_delta, tx_delta)
@@ -152,6 +157,9 @@ def sample_if_due(client, connection_id, *, now=None):
     state.attempted_at = attempted_at
     with transaction.atomic():
         traffic = _update_counters(state, observed_at, counters) if counters is not None else {}
+        if counters is None and state.counter_source.startswith("qmi:"):
+            # A missing WDS reading may hide a data-call reset. Rebase on recovery.
+            state.counters_at = None
         if signals or traffic:
             LteSample.objects.create(observed_at=observed_at, **signals, **traffic)
         state.save()

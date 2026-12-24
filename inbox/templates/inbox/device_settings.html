@@ -132,7 +132,7 @@
         <div class="device-facts-wide"><dt>Phone numbers</dt><dd>{% for number in probe.numbers %}<span class="wizard-phone">{{ number }}</span>{% empty %}Not available{% endfor %}</dd></div>
       </dl>
       {% if active.host == draft.host and active.port == draft.port and active.fingerprint and active.fingerprint != probe.fingerprint %}<div class="settings-alert form-errors" role="alert"><strong>The device key has changed.</strong><p>Previously trusted: <code>{{ active.fingerprint }}</code></p><p>Proposed key: <code>{{ probe.fingerprint }}</code></p><p>Confirm this change with your device administrator before trusting it.</p></div>{% endif %}
-      <div class="settings-alert notice" role="note">The device identity was read using the SSH key you confirmed. Approve these details to save the connection and start imports.</div>
+      <div class="settings-alert notice" role="note">The device identity was read using the SSH key you confirmed. After you approve this connection, the worker imports received SMS from the SIM and modem memory. It saves each segment to the archive, verifies the device copy, then deletes that copy to free space.</div>
       <form method="post" action="{% url 'device-settings' %}">{% csrf_token %}<input type="hidden" name="probe_id" value="{{ probe_id }}"><div class="wizard-actions"><button class="primary wizard-primary" type="submit" name="action" value="trust">Trust device and start imports</button><button class="wizard-quiet" type="submit" name="action" value="edit-access">Edit access</button><button class="wizard-quiet" type="submit" name="action" value="cancel">Reject and cancel</button></div></form>
     {% endif %}
   </section>

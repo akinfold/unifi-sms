@@ -26,8 +26,8 @@ _BEGIN = "__UNIFI_SMS_BEGIN__"
 _READY = "__UNIFI_SMS_READY__"
 _MAX_RESPONSE = 256 * 1024
 _HEX = re.compile(r"^[0-9A-Fa-f]+$")
-_LIST_HEADER = re.compile(r"^\+CMGL:\s*(\d+)\s*,")
-_READ_HEADER = re.compile(r"^\+CMGR:\s*")
+_LIST_HEADER = re.compile(r"^\+CMGL:\s*(\d+)\s*,\s*([0-3])\s*,")
+_READ_HEADER = re.compile(r"^\+CMGR:\s*[01]\s*,")
 _CHARSET_NAME = r"[A-Z0-9][A-Z0-9_-]{0,19}"
 _UNICODE_CHARSETS = ("UTF-8", "UCS2")
 
@@ -150,15 +150,10 @@ class ModemClient:
     def _reset_interfaces(self):
         self._wms = None
         self._qmi_unavailable = False
-        self._storage_client = None
-        self._at_storage = False
-        self._at_sms_ready = False
-
-    @staticmethod
-    def _slot(slot: int) -> int:
-        if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
-            raise ValueError("Slot must be a nonnegative integer")
-        return slot
+        self._stores = {}
+        self._at_pdu_mode = False
+        self._at_sms_storage = None
+        self._at_failed = False
 
     @parameterized("modem.session.open", lambda self: {
         "protocol": "ssh", "endpoint_id": digest(self.host), "port": self.port,
@@ -174,16 +169,26 @@ class ModemClient:
             self.__exit__(None, None, None)
             raise
 
-    def _prepare_at_sms(self):
-        if not self._at_sms_ready:
+    def _prepare_at_sms(self, storage):
+        if self._at_failed:
+            raise ModemError("The previous AT command did not finish")
+        if self._at_sms_storage == storage:
+            return
+        if not self._at_pdu_mode:
             lines = self._request("+CMGF?")
             modes = [re.fullmatch(r"\+CMGF:\s*([01])", line) for line in lines]
             self._original_mode = next((int(match[1]) for match in modes if match), None)
             if self._original_mode is None:
                 raise ModemError("Missing modem message mode")
             self._request("+CMGF=0")
-            self._request(f'+CPMS="{self.storage}"')
-            self._at_sms_ready = True
+            self._at_pdu_mode = True
+        previous = self._stores.get(self._at_sms_storage)
+        if previous is not None:
+            previous._listed.clear()
+            previous._verified = None
+        self._at_sms_storage = None
+        self._request(f'+CPMS="{storage}"')
+        self._at_sms_storage = storage
 
     def _qmi(self):
         """Keep one bridge per locked session and allocate services on demand."""
@@ -307,7 +312,6 @@ class ModemClient:
 
     def _remote_script(self) -> str:
         device = shlex.quote(self.device)
-        storage = self.storage
         lock_attempts = max(1, min(30, int(self.timeout) - 2))
         return f'''exec 2>&1
 umask 077
@@ -382,7 +386,7 @@ while IFS= read -r command; do
             number=${{command#*=}}
             case "$number" in ''|*[!0-9]*) exit 1;; esac
             prompt=1 ;;
-        '+CNUM'|'+CMGF?'|'+CMGF=0'|'+CMGF=1'|'+CPMS="{storage}"'|'+CMGL=4') ;;
+        '+CNUM'|'+CMGF?'|'+CMGF=0'|'+CMGF=1'|'+CPMS="SM"'|'+CPMS="ME"'|'+CMGL=4') ;;
         +CMGR=*|+CMGD=*)
             number=${{command#*=}}
             case "$number" in ''|*[!0-9]*) exit 1;; esac ;;
@@ -449,8 +453,14 @@ done
                 if line == "ERROR" or line.startswith(("+CMS ERROR:", "+CME ERROR:")):
                     raise ATRejected(line)
                 lines.append(line)
+        except ATRejected:
+            raise
         except TimeoutError as error:
+            self._at_failed = True
             raise ModemResponseFailure(unanswered=waiting and not self._buffer.strip()) from error
+        except Exception:
+            self._at_failed = True
+            raise
 
     def phone_numbers(self) -> list[str]:
         """Prefer the DMS number and use CNUM when DMS cannot supply one."""
@@ -799,7 +809,7 @@ done
         "payload_bytes": len(pdu), "timeout": self.timeout,
     })
     def _send_at(self, pdu):
-        self._prepare_at_sms()
+        self._prepare_at_sms(self.storage)
         deadline = time.monotonic() + self.timeout
         budget = [0]
         command = f"+CMGS={len(pdu) - 1 - pdu[0]}"
@@ -859,6 +869,12 @@ done
         if self._ssh is None:
             raise ModemError("Modem session is closed")
         try:
+            counters = qmi_info.traffic_counters(self._qmi())
+            if counters is not None:
+                return counters
+        except Exception:
+            pass
+        try:
             raw = read_command(self._ssh, TRAFFIC_COMMAND, timeout=min(self.timeout, 5))
         except SSHCommandError:
             return None
@@ -874,13 +890,60 @@ done
         except ATRejected:
             return {}
 
+    def sms_storage(self, name):
+        """Keep independent slot lists for the two stores under the same modem lock."""
+        if name not in ("SM", "ME"):
+            raise ValueError("Storage must be SM or ME")
+        if name not in self._stores:
+            self._stores[name] = _SmsStorage(self, name)
+        return self._stores[name]
+
+    def list_pdus(self) -> dict[int, str]:
+        return self.sms_storage(self.storage).list_pdus()
+
+    def read_pdu(self, slot: int) -> str | None:
+        return self.sms_storage(self.storage).read_pdu(slot)
+
+    def delete(self, slot: int) -> None:
+        self.sms_storage(self.storage).delete(slot)
+
+
+class _SmsStorage:
+    """Bind all reads and deletes for one listing to its original interface and store."""
+
+    def __init__(self, client, name):
+        self._client = client
+        self.storage = name
+        self._storage_client = None
+        self._at_storage = False
+        self._listed = {}
+        self._verified = None
+
+    def _check_session(self):
+        if self._client._stores.get(self.storage) is not self:
+            raise ModemError("The SMS storage session has ended")
+
+    def _request(self, command):
+        if self._client._at_failed or self._client._at_sms_storage != self.storage:
+            raise ModemError("The AT storage selection is no longer valid")
+        return self._client._request(command)
+
+    @staticmethod
+    def _slot(slot: int) -> int:
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
+            raise ValueError("Slot must be a nonnegative integer")
+        return slot
+
     def list_pdus(self) -> dict[int, str]:
         """Pin the storage interface before exposing slot numbers to the importer."""
+        self._check_session()
+        self._listed = {}
+        self._verified = None
         if self._storage_client is not None:
             return self._storage_client.list_pdus()
         if not self._at_storage:
             try:
-                storage = QmiStorage(self._messaging(), self.storage)
+                storage = QmiStorage(self._client._messaging(), self.storage)
             except Exception:
                 storage = None
             if storage is not None:
@@ -891,9 +954,10 @@ done
                 else:
                     self._storage_client = storage
                     return found
-        self._prepare_at_sms()
+        self._client._prepare_at_sms(self.storage)
         lines = self._request("+CMGL=4")
         found = {}
+        seen = set()
         slot = None
         for line in lines:
             header = _LIST_HEADER.match(line)
@@ -901,20 +965,26 @@ done
                 if slot is not None:
                     raise ModemError("Missing PDU after CMGL header")
                 slot = int(header[1])
-            elif slot is not None and _HEX.fullmatch(line) and len(line) % 2 == 0:
-                if slot in found:
+                received = header[2] in ("0", "1")
+                if slot in seen:
                     raise ModemError("Duplicate modem slot")
-                found[slot] = line.upper()
+                seen.add(slot)
+            elif slot is not None and _HEX.fullmatch(line) and len(line) % 2 == 0:
+                if received:
+                    found[slot] = line.upper()
                 slot = None
             elif not line.startswith("+CMTI:"):
                 raise ModemError("Unexpected CMGL response")
         if slot is not None:
             raise ModemError("Missing PDU after CMGL header")
         self._at_storage = True
+        self._listed = found.copy()
         return found
 
     def read_pdu(self, slot: int) -> str | None:
-        """Read one slot; return None only when the modem reports it missing."""
+        """Read one slot and return None only when the modem reports it missing."""
+        self._check_session()
+        self._verified = None
         slot = self._slot(slot)
         if self._storage_client is not None:
             return self._storage_client.read_pdu(slot)
@@ -930,20 +1000,31 @@ done
         pdu = None
         for line in lines:
             if _READ_HEADER.match(line):
+                if header:
+                    raise ModemError("Multiple CMGR headers")
                 header = True
             elif header and _HEX.fullmatch(line) and len(line) % 2 == 0:
                 if pdu is not None:
                     raise ModemError("Multiple PDUs in CMGR response")
                 pdu = line.upper()
+            elif not line.startswith("+CMTI:"):
+                raise ModemError("Unexpected CMGR response")
         if not header or pdu is None:
             raise ModemError("Missing PDU in CMGR response")
+        if self._listed.get(slot) == pdu:
+            self._verified = slot
         return pdu
 
     def delete(self, slot: int) -> None:
-        """Delete one validated slot once; an ambiguous result is not retried."""
+        """Delete one verified slot once, even if the acknowledgement is lost."""
+        self._check_session()
         slot = self._slot(slot)
         if self._storage_client is not None:
             return self._storage_client.delete(slot)
         if not self._at_storage:
             raise ModemError("List messages before deleting a storage slot")
+        if self._verified != slot:
+            raise ModemError("Verify the listed SMS before deleting it")
+        self._verified = None
+        self._listed.pop(slot)
         self._request(f"+CMGD={slot}")

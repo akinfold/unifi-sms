@@ -14,12 +14,13 @@ from .ssh import command_deadline
 
 _BRIDGE = Path(__file__).parent / "qmi_bridge" / "qmi-bridge-mips"
 _CTL = 0
+_WDS = 1
 _DMS = 2
 _NAS = 3
 _WMS = 5
 _VOICE = 9
 _RAW_SEND = 0x0020
-_RESPONSE = {_CTL: 1, _DMS: 2, _NAS: 2, _WMS: 2, _VOICE: 2}
+_RESPONSE = {_CTL: 1, _WDS: 2, _DMS: 2, _NAS: 2, _WMS: 2, _VOICE: 2}
 
 
 class ResponseTimeout(TimeoutError):
