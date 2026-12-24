@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const readyMarker = "QMI1 READY\n"
+
 type bridgeDiagnostics struct {
 	mu      sync.Mutex
 	started time.Time
@@ -77,8 +79,17 @@ func runBridge(input io.ReadCloser, output io.Writer, stderr io.Writer, dial fun
 		d.emit("connect_failed", 0)
 		return 1
 	}
+	defer input.Close()
+	defer conn.Close()
 	d.emit("connected", 0)
 	conn.SetDeadline(time.Now().Add(2 * time.Minute))
+
+	// The upload and the first QMI frame share stdin. Acknowledge startup
+	// before either relay can read a request or write a proxy response.
+	if n, err := output.Write([]byte(readyMarker)); err != nil || n != len(readyMarker) {
+		d.emit("stdout_failed", 0)
+		return 1
+	}
 
 	results := make(chan copyResult, 2)
 	go func() {
@@ -91,13 +102,9 @@ func runBridge(input io.ReadCloser, output io.Writer, stderr io.Writer, dial fun
 	result := <-results
 	if result.err != nil {
 		d.emit(result.phase, 0)
-	}
-	// Main exits without waiting on a device read that Close cannot interrupt.
-	conn.Close()
-	input.Close()
-	if result.err != nil {
 		return 1
 	}
+	// Main exits without waiting on a device read that Close cannot interrupt.
 	return 0
 }
 

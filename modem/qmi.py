@@ -13,6 +13,7 @@ from .ssh import command_deadline
 
 
 _BRIDGE = Path(__file__).parent / "qmi_bridge" / "qmi-bridge-mips"
+_READY = b"QMI1 READY\n"
 _CTL = 0
 _WDS = 1
 _DMS = 2
@@ -247,6 +248,22 @@ class _BridgeDiagnostics:
             event("error", "qmi.bridge", **fields)
 
 
+def _wait_for_bridge(channel, deadline):
+    # Read only the startup marker. WMS owns every subsequent byte on stdout.
+    received = bytearray()
+    while len(received) < len(_READY):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("QMI bridge startup timed out")
+        channel.settimeout(remaining)
+        chunk = channel.recv(len(_READY) - len(received))
+        if not chunk:
+            raise EOFError("QMI bridge closed before startup completed")
+        received.extend(chunk)
+        if not _READY.startswith(received):
+            raise ProtocolError("Invalid QMI bridge startup marker")
+
+
 @contextlib.contextmanager
 def open_wms(ssh, timeout, device, *, startup_timeout=35, messaging=True, attempt=1):
     # Upload the helper inside a private directory. The shell removes it on exit.
@@ -288,6 +305,8 @@ chmod 700 "$tmp/bridge" || exit 1
                        attempt=attempt):
                 channel.exec_command(script)
                 channel.sendall(binary)
+            with trace("qmi.ready", protocol="qmi", attempt=attempt):
+                _wait_for_bridge(channel, deadline)
         wms = WMS(channel, timeout, attempt=attempt)
         wms.open(messaging=messaging)
         diagnostics.drain(channel)

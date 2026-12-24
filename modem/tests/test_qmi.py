@@ -1,7 +1,7 @@
 import struct
 import unittest
 from contextlib import nullcontext
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from modem.outbound import OutboundError, OutboundUnknown
 from modem.qmi import ProtocolError, ResponseTimeout, WMS, open_wms
@@ -36,6 +36,7 @@ def response(service, cid, tx, msg, fields, *, flags=None):
     return (struct.pack("<BHBBB", 1, len(body) + 5, 128, service, cid) + body).hex()
 
 
+READY = b"QMI1 READY\n"
 SUCCESS = "02040000000000"
 OPEN = [
     response(0, 0, 1, 0xFF00, SUCCESS),
@@ -48,19 +49,43 @@ class QMITests(unittest.TestCase):
     def test_bridge_startup_has_its_own_default_timeout(self):
         ssh = Mock()
         channel = ssh.get_transport().open_session.return_value
+        channel.recv.side_effect = [b"QMI1 ", b"READY\n"]
+        channel.recv_stderr_ready.return_value = False
         with (
             patch("modem.qmi._BRIDGE") as bridge,
             patch("modem.qmi.command_deadline", return_value=nullcontext(135)) as deadline,
-            patch("modem.qmi.time.monotonic", return_value=100),
+            patch("modem.qmi.time") as clock,
             patch("modem.qmi.WMS") as wms,
         ):
             bridge.read_bytes.return_value = b"bridge"
+            clock.monotonic.side_effect = [100, 103, 106]
             with open_wms(ssh, 15, "/dev/ttyUSB2"):
                 deadline.assert_called_once_with(channel, 35)
                 ssh.get_transport().open_session.assert_called_once_with(timeout=35)
-                channel.settimeout.assert_called_once_with(35)
+                self.assertEqual(channel.settimeout.call_args_list, [call(35), call(32), call(29)])
+                self.assertEqual(channel.recv.call_args_list, [call(len(READY)), call(6)])
                 channel.sendall.assert_called_once_with(b"bridge")
                 wms.assert_called_once_with(channel, 15, attempt=1)
+
+    def test_slow_marker_cannot_extend_the_upload_deadline(self):
+        ssh = Mock()
+        channel = ssh.get_transport().open_session.return_value
+        channel.recv.return_value = b"Q"
+        channel.recv_stderr_ready.return_value = False
+        with (
+            patch("modem.qmi._BRIDGE") as bridge,
+            patch("modem.qmi.command_deadline", return_value=nullcontext(135)),
+            patch("modem.qmi.time") as clock,
+            patch("modem.qmi.WMS") as wms,
+        ):
+            bridge.read_bytes.return_value = b"bridge"
+            clock.monotonic.side_effect = [100, 134, 135]
+            with self.assertRaises(TimeoutError), open_wms(ssh, 15, "/dev/ttyUSB2"):
+                self.fail("Bridge startup exceeded its deadline")
+        channel.recv.assert_called_once_with(len(READY))
+        channel.sendall.assert_called_once_with(b"bridge")
+        channel.close.assert_called_once()
+        wms.assert_not_called()
 
     def test_protocol_frames_allocation_registration_submission_and_release(self):
         channel = Proxy(OPEN + [

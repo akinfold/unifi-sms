@@ -308,6 +308,17 @@ class FakeModem:
                 data.extend(part)
             return bytes(data)
 
+        channel.sendall_stderr(b"QMI1 start 0 0\nQMI1 connected 100 0\n")
+        channel.sendall(b"QMI1 ")
+        channel.settimeout(0.1)
+        try:
+            channel.recv(1)
+        except socket.timeout:
+            pass
+        else:
+            raise AssertionError("Expected the client to wait for the full readiness marker")
+        channel.settimeout(15)
+        channel.sendall(b"READY\n")
         while header := read(6):
             marker, size, direction, service, cid = struct.unpack("<BHBBB", header)
             check((marker, direction) == (1, 0), "Invalid QMUX header")
@@ -317,8 +328,7 @@ class FakeModem:
             fields = raw[struct.calcsize(layout):]
             check(not flags and length == len(fields), "Invalid QMI request")
             if (service, message) == (0, 0xFF00):
-                channel.sendall_stderr(b"QMI1 start 0 0\nQMI1 connected 100 0\n"
-                                       b"QMI1 request_received 200 28\nQMI1 request_forwarded 210 28\n")
+                channel.sendall_stderr(b"QMI1 request_received 200 28\nQMI1 request_forwarded 210 28\n")
                 if self.qmi_attempts == 1:
                     # The proxy accepted the open request but never replied.
                     channel.settimeout(30)
@@ -603,6 +613,16 @@ def main():
                 events = [json.loads(line) for line in log]
             retries = [e for e in events if e["action"] == "qmi.retry"]
             check(len(retries) == 1, "Expected exactly one QMI connection retry")
+            startup = [
+                (e["fields"]["attempt"], e["action"]) for e in events
+                if e["request_id"] == retries[0]["request_id"] and (
+                    (e["action"] == "qmi.ready" and e["fields"]["status"] == "succeeded")
+                    or (e["action"] == "qmi.request" and e["fields"]["status"] == "started"
+                        and e["fields"]["message_code"] == 0xFF00)
+                )
+            ]
+            check(startup == [(1, "qmi.ready"), (1, "qmi.request"), (2, "qmi.ready"), (2, "qmi.request")],
+                  "Each CTL Open must follow its own bridge readiness confirmation")
             phases = [(e["fields"]["attempt"], e["fields"]["phase"]) for e in events
                       if e["action"] == "qmi.bridge" and e["request_id"] == retries[0]["request_id"]]
             check((1, "request_forwarded") in phases and (1, "response_received") not in phases
