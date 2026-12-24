@@ -1,5 +1,4 @@
 import unittest
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from modem.balance import balance_pdu, parse_cusd
@@ -148,7 +147,7 @@ class BalanceTransportTests(unittest.TestCase):
         for selected, expected_ims in ((None, False), ("qmi_ims_on", True)):
             self.client._channel = FakeChannel(b"")
             wms = Mock()
-            with patch("modem.client.open_wms", return_value=nullcontext(wms)), \
+            with patch.object(self.client, "_messaging", return_value=wms), \
                     patch.object(self.client, "_sms_center", return_value=("12345", 145)), \
                     patch.object(self.client, "_check_sim"):
                 self.assertIsNone(self.client.request_balance(
@@ -177,7 +176,7 @@ class BalanceTransportTests(unittest.TestCase):
     def test_only_default_route_falls_back_after_preparation_failure(self):
         self.client._channel = FakeChannel(b"")
         for verified in (None, "qmi_ims_off"):
-            with patch("modem.client.open_wms", side_effect=RuntimeError("Unsupported WMS")), \
+            with patch.object(self.client, "_messaging", side_effect=RuntimeError("Unsupported WMS")), \
                     patch.object(self.client, "_sms_center", return_value=("12345", 145)), \
                     patch.object(self.client, "_check_sim"), \
                     patch.object(self.client, "_send_at") as send:

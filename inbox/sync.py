@@ -1,10 +1,11 @@
 import fcntl
 import hashlib
+from collections import Counter
 from contextlib import contextmanager
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 from modem.client import ModemClient
 from modem.pdu import decode_pdu
@@ -37,7 +38,7 @@ def importer_lock():
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def archive(source, slot, pdu, *, device_identity="", sim_identity=""):
+def archive(source, slot, pdu, *, device_identity="", sim_identity="", peer_source=None):
     digest = fingerprint(source, pdu)
     # A durable transaction must finish before any modem deletion can start.
     with transaction.atomic(durable=True):
@@ -47,11 +48,20 @@ def archive(source, slot, pdu, *, device_identity="", sim_identity=""):
             receipt.slot = slot
             receipt.save(update_fields=["cleared_at", "slot"])
             return receipt
+        # Identical copies share one message and delivery, but each store needs
+        # its own cleanup receipt. Preserve empty receipts after archive deletion.
+        if peer_source is not None:
+            peer = Receipt.objects.filter(fingerprint=fingerprint(peer_source, pdu)).first()
+            if peer:
+                return Receipt.objects.create(
+                    source=source, slot=slot, fingerprint=digest, message_id=peer.message_id,
+                    part=peer.part, pdu=peer.pdu if peer.message_id is not None else "",
+                )
         decoded = decode_pdu(pdu)
         message = None
         if decoded.concat_ref is not None:
             candidates = Message.objects.filter(
-                source=source,
+                source__in=(source, peer_source),
                 sender=decoded.sender,
                 concat_ref=decoded.concat_ref,
                 total_parts=decoded.total,
@@ -63,8 +73,9 @@ def archive(source, slot, pdu, *, device_identity="", sim_identity=""):
                     candidate.saved_parts < candidate.total_parts
                     and not candidate.receipts.filter(part=decoded.part).exists()
                 ):
+                    if message is not None:
+                        raise ValueError("Multiple incomplete messages match this SMS segment")
                     message = candidate
-                    break
         if message is None:
             message = Message.objects.create(
                 source=source,
@@ -119,36 +130,60 @@ def refresh_phone_once(client_factory=ModemClient):
                 refresh_phone(client_factory, config)
 
 
-def _import_messages(client, source, device_identity):
-    pdus = client.list_pdus()
+def _import_storage(client, store, name, sources, device_identity):
+    source = sources[name]
+    peer_source = sources["ME" if name == "SM" else "SM"]
+    pdus = store.list_pdus()
     sim_identity = ""
-    if device_identity and balance.waiting_for_reply(device_identity):
+    if pdus and device_identity and balance.waiting_for_reply(device_identity):
         try:
             sim_identity, _ = client.balance_identity(include_network=False)
         except Exception as exc:
             audit.event("error", "import.sim_identity_failed", exception=exc)
-    present = [fingerprint(source, pdu) for pdu in pdus.values()]
+    remaining = Counter(fingerprint(source, pdu) for pdu in pdus.values())
     Receipt.objects.filter(source=source, cleared_at__isnull=True).exclude(
-        fingerprint__in=present
+        fingerprint__in=list(remaining)
     ).update(cleared_at=timezone.now())
     rejected = 0
     for slot, pdu in pdus.items():
         try:
             receipt = archive(
                 source, slot, pdu, device_identity=device_identity,
-                sim_identity=sim_identity,
+                sim_identity=sim_identity, peer_source=peer_source,
             )
         except ValueError as exc:
-            audit.event("error", "import.decode_failed", slot=slot, exception=exc)
+            audit.event("error", "import.decode_failed", storage=name, slot=slot, exception=exc)
             rejected += 1
             continue
-        if client.read_pdu(slot) != pdu:
-            audit.event("error", "import.slot_changed", slot=slot)
+        if store.read_pdu(slot) != pdu:
+            audit.event("error", "import.slot_changed", storage=name, slot=slot)
             rejected += 1
             continue
-        client.delete(slot)
-        Receipt.objects.filter(pk=receipt.pk).update(cleared_at=timezone.now())
+        store.delete(slot)
+        remaining[receipt.fingerprint] -= 1
+        if not remaining[receipt.fingerprint]:
+            Receipt.objects.filter(pk=receipt.pk).update(cleared_at=timezone.now())
     return rejected
+
+
+def _import_messages(client, config, device_identity):
+    # Keep both legacy source IDs so existing receipts and partial messages still match.
+    sources = {
+        name: hashlib.sha256(f"{config.host}:{config.port}:{config.device}:{name}".encode()).hexdigest()
+        for name in ("SM", "ME")
+    }
+    rejected = 0
+    failed = []
+    for name in sources:
+        try:
+            store = client if name == config.storage else client.sms_storage(name)
+            rejected += _import_storage(client, store, name, sources, device_identity)
+        except DatabaseError:
+            raise
+        except Exception as exc:
+            audit.event("error", "import.storage_failed", storage=name, exception=exc)
+            failed.append("SIM" if name == "SM" else "modem memory")
+    return rejected, failed
 
 
 def _sample_statistics(client, device_identity):
@@ -194,15 +229,17 @@ def _sync_locked(state, client_factory):
         return
     state.state, state.detail = "syncing", "Reading the modem."
     state.save()
-    source = hashlib.sha256(
-        f"{config.host}:{config.port}:{config.device}:{config.storage}".encode()
-    ).hexdigest()
     try:
         with client_factory(**config.client_kwargs) as client:
             try:
-                rejected = _import_messages(client, source, device_identity)
+                rejected, failed = _import_messages(client, config, device_identity)
             finally:
                 _sample_statistics(client, device_identity)
+        if failed:
+            state.state = "error"
+            state.detail = f"Import failed for {' and '.join(failed)}. The next scan will retry pending slots."
+            state.save()
+            return
         state.state = "warning" if rejected else "ok"
         state.detail = (
             f"{rejected} slot(s) retained because decoding or verification failed."

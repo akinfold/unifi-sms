@@ -158,7 +158,9 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Verify fresh installation and administrator setup
         run: python "$SMOKE_TEST_DIR/smoke_install.py" --image unifi-sms:ci
-      - name: Verify SMS import, durable storage, slot cleanup, and email delivery
+      - name: Verify dual storage import and LTE measurements over QMI
+        run: python "$SMOKE_TEST_DIR/smoke_sms.py" --image unifi-sms:ci --qmi
+      - name: Verify SMS import, slot cleanup, and email delivery with AT fallback
         run: python "$SMOKE_TEST_DIR/smoke_sms.py" --image unifi-sms:ci
       - name: Verify email forwarding statuses, sent times, and disabled visibility
         id: forwarding-ui

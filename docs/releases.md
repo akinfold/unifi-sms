@@ -20,11 +20,12 @@ This check runs in ordinary CI and release validation before either registry rec
 
 CI runs the candidate image in a disposable container with networking disabled. A simulated LTE Pro accepts real SSH connections with a pinned host key and serves synthetic SMS through the modem command protocol. A local SMTP server captures the email. Both servers use the container's loopback interface; the check needs no device, mail account, or registry credentials.
 
-The check runs the application's worker and verifies PDU decoding, sender and received time, message and receipt storage, slot rereading, slot deletion, and email delivery. When the device receives a delete command, the simulator opens a separate SQLite connection and requires the archived SMS to be committed already. The SMTP server first rejects delivery temporarily: the SMS must remain archived, its slot must be cleared, and a retry must be recorded. The next worker run must deliver the email with the correct SMTP envelope, headers, sender, received time, and Unicode text. A final worker run must leave the archive unchanged and send no duplicate email.
+The simulator puts identical received SMS in the same slot number on the SIM and in modem memory. The check runs the worker and verifies the decoded message, sender, received time, two cleanup receipts, verification and deletion of each copy, and a single email delivery. In QMI mode, it also checks the saved WDS counters and NAS signal measurements. When the device receives a delete command, the simulator opens a separate SQLite connection and requires the archived SMS to be committed already. The SMTP server first rejects delivery temporarily: the SMS must remain archived, its slot must be cleared, and a retry must be recorded. The next worker run must deliver the email with the correct SMTP envelope, headers, sender, received time, and Unicode text. A final worker run must leave the archive unchanged and send no duplicate email.
 
 This gate runs in ordinary CI and before every release publication. A failed assertion blocks both registries. It runs on both native Linux AMD64 and ARM64 runners and removes its temporary container and data volume after the run. To run it locally against an existing image:
 
 ```sh
+python scripts/smoke_sms.py --image unifi-sms:ci --qmi
 python scripts/smoke_sms.py --image unifi-sms:ci
 ```
 

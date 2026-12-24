@@ -161,6 +161,10 @@ class _FakeModem:
     def __exit__(self, exc_type, exc_value, traceback):
         return False
 
+    def sms_storage(self, name):
+        self.test_case.assertEqual(name, "ME")
+        return _FakeModem({}, self.test_case)
+
     def list_pdus(self):
         return dict(self.pdus)
 

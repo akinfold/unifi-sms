@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from modem.outbound import OutboundError, OutboundUnknown
-from modem.qmi import WMS, open_wms
+from modem.qmi import ProtocolError, ResponseTimeout, WMS, open_wms
 
 
 class Proxy:
@@ -56,7 +56,7 @@ class QMITests(unittest.TestCase):
         ):
             bridge.read_bytes.return_value = b"bridge"
             with open_wms(ssh, 15, "/dev/ttyUSB2"):
-                deadline.assert_called_once_with(ssh, 35)
+                deadline.assert_called_once_with(channel, 35)
                 ssh.get_transport().open_session.assert_called_once_with(timeout=35)
                 channel.settimeout.assert_called_once_with(35)
                 channel.sendall.assert_called_once_with(b"bridge")
@@ -111,3 +111,46 @@ class QMITests(unittest.TestCase):
         wms = WMS(channel, 1)
         wms.open()
         self.assertEqual(wms.send(b"\x01", True), "")
+
+
+class SessionTests(unittest.TestCase):
+    def test_ctl_release_after_more_than_255_transactions(self):
+        channel = Proxy([response(0, 0, 2, 0x23, SUCCESS)])
+        wms = WMS(channel, 1)
+        wms.transaction = 256
+        wms.clients[5] = 7
+        wms.close()
+        self.assertEqual(channel.sent, ["0110000000000002230005000102000507"])
+
+    def test_partial_frames_and_send_timeouts_are_not_modem_silence(self):
+        for chunks, send_error, expected in [
+            ([TimeoutError()], None, ResponseTimeout),
+            ([b""], None, EOFError),
+            ([b"\1", TimeoutError()], None, ProtocolError),
+            ([b"\1", b""], None, ProtocolError),
+            ([b"\1", ConnectionResetError()], None, ProtocolError),
+            ([], TimeoutError(), TimeoutError),
+        ]:
+            with self.subTest(chunks=chunks, send_error=send_error):
+                channel = Mock()
+                channel.sendall.side_effect = send_error
+                channel.recv.side_effect = chunks
+                wms = WMS(channel, 1)
+                wms.clients[2] = 6
+                with self.assertRaises(expected) as failure:
+                    wms.request(2, 0x2D)
+                self.assertIs(type(failure.exception), expected)
+
+    def test_ussd_indication_is_scoped_to_the_current_voice_client_and_request(self):
+        channel = Proxy([
+            response(9, 8, 0, 0x3E, "01010002", flags=4)
+            + response(9, 7, 0, 0x3E, "01010001", flags=4)
+            + response(9, 7, 1, 0x3A, SUCCESS),
+            response(9, 7, 2, 0x3C, SUCCESS),
+        ])
+        wms = WMS(channel, 1)
+        wms.clients[9] = 7
+        wms.request(9, 0x3A)
+        self.assertEqual(wms.indications, [(9, 0x3E, {1: b"\1"})])
+        wms.request(9, 0x3C)
+        self.assertEqual(wms.indications, [])

@@ -13,7 +13,7 @@
   {% if not device_ready %}<div class="settings-alert notice">Connect a trusted device in <a href="{% url 'device-settings' %}"><u>Device</u></a> to enable recovery.</div>{% endif %}
   {% if enabled and state.next_check_at %}
     <div class="settings-alert notice" role="status">
-      Recovery in progress. Failed checks {{ state.failures }} · Reboot attempts {{ state.reboot_attempts }} · Next check {{ state.next_check_at|date:"d.m.Y H:i:s" }} UTC
+      Recovery in progress. Consecutive QMI and AT timeouts {{ state.failures }} · Reboot attempts {{ state.reboot_attempts }} · Next check {{ state.next_check_at|date:"d.m.Y H:i:s" }} UTC
     </div>
   {% endif %}
   {% if pending %}<p role="status">Reports awaiting email delivery ({{ pending }})</p>{% endif %}
@@ -24,12 +24,12 @@
       <div class="setting-toggle">
         <label for="id_enabled">{{ form.enabled }}<span>
           <strong>Enable automatic reboot over SSH</strong>
-          <small>After a missed hourly check, the service checks twice more at the modem response timeout interval. After three consecutive failures, it verifies the host key and device model and runs <code>/sbin/reboot</code>.</small>
+          <small>After a missed hourly check, the service checks QMI first and uses AT as a fallback. Only three consecutive checks in which both interfaces time out can trigger a reboot. The service verifies the SSH host key, device model and boot ID, then checks both interfaces again before running <code>/sbin/reboot</code>.</small>
         </span></label>
       </div>
       <div class="settings-alert notice">
         <strong>Each reboot interrupts LTE connectivity.</strong>
-        The service checks the device after startup. If it still cannot get a status, it retries every five minutes and reboots again after each failed check until the device responds or you turn recovery off.
+        The service checks the device after startup. If both QMI and AT still time out, it checks again every five minutes and can reboot again until either interface responds or you turn recovery off. SSH failures, setup errors and explicit modem rejections cannot trigger a reboot.
       </div>
       <div class="setting-field">
         {{ form.recipient.label_tag }}{{ form.recipient }}

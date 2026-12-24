@@ -37,7 +37,7 @@ You need a NAS or another Docker host that supports **Linux AMD64 or ARM64 conta
 - **Track LTE statistics.** View download and upload volumes, the transfer rates your connection carried, and signal quality. Browse daily and monthly traffic totals for a selected date range. See [LTE statistics](docs/behavior.md#lte-statistics).
 - **Recover an unresponsive modem.** Enable [automatic recovery](docs/behavior.md#automatic-device-recovery) for a trusted device and receive email reports about failed checks, restarts, and recovery. This feature is off by default. Each restart interrupts LTE service.
 - **Trace a request.** Open [Logs](docs/behavior.md#service-logs) to follow activity, filter by request ID, or download the retained logs as a ZIP file.
-- **Keep device storage available.** The LTE Pro has limited space for SMS. UniFi SMS saves each segment to the archive before deleting its device copy to make room for new messages.
+- **Keep device storage available.** UniFi SMS reads received SMS from the SIM and the modem’s internal memory. It archives each segment, checks the original again, then clears the matching slot. Identical copies in both stores appear once in the inbox.
 
 One container runs the web app and importer; one persistent volume holds the archive and settings. The importer checks for messages about once a minute. Messages it cannot safely decode, save, or verify remain on the device with a warning. See [SMS import and deletion](docs/behavior.md#sms-import-and-deletion) for details.
 
@@ -47,7 +47,7 @@ One container runs the web app and importer; one persistent volume holds the arc
 
 ## Verify your first SMS
 
-After you approve the LTE Pro in the connection wizard, imports begin and archived copies are removed from the device to free its slots. Send a test SMS to the SIM, wait for the next scan, and open it in the inbox. **Saved in your archive. Device slot cleared.** confirms both steps for that message.
+After you approve the LTE Pro in the connection wizard, the worker starts importing SMS and clearing archived copies from both the SIM and modem memory. Send a test SMS to the SIM, wait for the next scan, and open it in the inbox. **Saved in your archive. Device slot cleared.** confirms both steps for that message.
 
 Need help with SSH credentials or the device fingerprint? Follow [First launch](docs/nas-first-run.md). Entering the LTE Pro's IP directly is the shortest route; local network search is optional.
 
