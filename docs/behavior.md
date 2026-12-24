@@ -22,7 +22,7 @@ Device and SMTP configuration comes from the web interface. Legacy `LTE_*` and `
 
 ## Device information
 
-The inbox shows the configured SSH address, the hardware model read from `board.name` in `/etc/board.info`, the phone number stored on the SIM, and the time of the last successful SIM check. Device details are visible only to signed-in administrators. The worker reads the SIM number with `AT+CNUM` after administrator setup, checks it automatically every hour, and saves the result in SQLite. Some SIM cards do not store a number; the inbox shows **Not available** when the device returns none.
+The inbox shows the configured SSH address, the hardware model read from `board.name` in `/etc/board.info`, the phone number stored on the SIM, and the time of the last successful SIM check. Device details are visible only to signed-in administrators. The worker reads the subscriber number through QMI after administrator setup and every hour after that. If the modem cannot supply a number through QMI, the worker tries AT+CNUM. It saves the result in SQLite. Some SIM cards do not store a number. The inbox shows **Not available** when the device returns none.
 
 Select **Update from device** to refresh the model and SIM number, for example after replacing the SIM. The button shows **Updating…** until the worker finishes. A request waits if the worker is importing messages or forwarding email. Number checks use the same modem lock as SMS imports.
 
@@ -34,11 +34,11 @@ A successful empty response clears the previous number. Changing the configured 
 
 Automatic recovery is off by default. To enable it, first trust the device in **Settings → Device** and configure an SMTP server and sender in **Settings → Email forwarding**. Open **Settings → Recovery**, enter a report address, select **Enable automatic reboot over SSH**, and save. This setting applies only to the trusted connection. If the connection changes, review the new device before enabling recovery again.
 
-**A reboot interrupts LTE connectivity.** If the hourly check times out or loses the connection, the worker waits one modem response timeout (15 seconds) before each of two more attempts. The worker shares the modem lock with other jobs, so an active job can delay a check. Opening the inbox or selecting **Update from device** cannot add to the failure count. A successful manual check ends recovery.
+**A reboot interrupts LTE connectivity.** If the hourly check times out or loses the connection, the worker starts checking both interfaces. It checks the operating mode through QMI first and asks for the message mode through AT if QMI fails. The worker waits one modem response timeout (15 seconds) between consecutive checks. A busy importer can delay a check. Opening the inbox or selecting **Update from device** cannot increase the failure count. A successful manual check ends recovery.
 
-After three consecutive failures, the worker can run `/sbin/reboot` over SSH. It requires a verified host key, a supported `U-LTE-Pro-EU` board, a matching Linux boot ID, and a timed-out AT status check. A missing SIM number, a failed login, or a busy modem lock cannot authorize a reboot.
+A check counts toward a reboot only when both requests time out without a reply. A failed login, an unavailable QMI bridge, a busy modem lock, a partial response or an explicit modem error cannot authorize a reboot. After three consecutive dual timeouts, the worker reconnects over SSH and checks both interfaces once more. It runs `/sbin/reboot` only if both still time out, the SSH host key is trusted, the board is `U-LTE-Pro-EU` and the Linux boot ID still matches.
 
-The worker checks status two minutes after a restart attempt. A changed boot ID confirms a restart. A valid response to `AT+CMGF?` confirms that the modem responds again. The email report includes a UTC timeline and distinguishes these two results. If the status check fails, the worker sends a failure report and checks again five minutes after the attempt. Each subsequent failed check triggers another restart when the safety checks pass. The cycle continues until the device responds or you turn recovery off. If SSH is unavailable, the worker reports the blocked attempt and retries in five minutes.
+The worker checks status two minutes after a restart attempt. A changed boot ID confirms a restart. A valid status response over either interface confirms recovery. The email report includes a UTC timeline and distinguishes these results. If the modem still does not respond, the worker reports the failure and checks again five minutes after the attempt. Every further restart requires another check of both interfaces and the same safety checks. The cycle ends when the device responds or you turn recovery off.
 
 The worker sends a recovery report when the device responds. If SMTP fails, reports remain in the database. Delivery retries start after one minute and back off to one hour. **Settings → Recovery** shows how many reports still await delivery. After a process interruption, a retry can deliver the same report twice with the same Message-ID.
 
@@ -62,13 +62,15 @@ To bound resource use, the service inspects up to 128 KiB of a request body read
 
 ## LTE statistics
 
-Open **LTE statistics** to view mobile data, transfer rates, and signal quality for the last 24 hours, 7 days, or 30 days. The worker samples the modem while it polls for SMS. Transfer rates show observed traffic and do not run a speed test. Select RSRP, RSRQ, or SINR to see how reception, signal quality, or interference changed. Hover over the chart or focus it and use the arrow keys to inspect an interval.
+Open **LTE statistics** to view mobile data, transfer rates, and signal quality for the last 24 hours, 7 days, or 30 days. The worker reads LTE signal measurements over QMI with AT as a fallback. It samples the modem while it polls for SMS. Transfer rates show observed traffic and do not run a speed test. Select RSRP, RSRQ, or SINR to see how reception, signal quality, or interference changed. Hover over the chart or focus it and use the arrow keys to inspect an interval.
 
 In **Traffic history**, select an inclusive UTC date range and group the data by day or month. The download and upload totals include measured intervals within the selected dates. Missing measurements appear as gaps. History starts when the worker collects its first valid counter interval.
 
 The application keeps recent samples for 30 days and daily totals for up to 10 calendar years. Upgrading preserves the SMS archive and starts collecting new statistics. No prior traffic records are estimated.
 
 ## SIM balance
+
+The worker prefers QMI for SIM identity, carrier details and USSD. If QMI cannot prepare a USSD request, the worker tries AT before submission. After submission, it never repeats the request through another interface. SMS requests use the verified sending profile when available.
 
 Open **SIM balance → Set up monitoring** and confirm your carrier and plan. A network prefix from the SIM can suggest an operator. For an unlisted plan, choose **Set up manually** and enter the balance request published by your carrier. You can test direct USSD, an SMS request, or a service code that returns a balance by SMS. For the SMS methods, enter the reply sender exactly as it appears in received messages. Availability depends on the plan, network, and modem. Carrier request charges may apply.
 
@@ -94,9 +96,11 @@ Successful recipients are recorded separately, so a retry after a partial failur
 
 ## SMS import and deletion
 
-Each scan selects storage with `AT+CPMS`, reads PDUs with `AT+CMGL=4`, and supports zero-based slot numbers. Text decoding covers GSM-7, its standard extension alphabet, UCS-2, numeric and alphanumeric senders, and multipart headers with 8-bit or 16-bit references.
+The worker first requests received SMS through QMI WMS, the modem's messaging service. It reads the configured storage only, either SIM (`SM`) or device memory (`ME`). If QMI is unavailable or rejects a request before the scan returns any slots, the worker can start a fresh scan with `AT+CPMS` and `AT+CMGL=4`. A malformed QMI listing stops the import. The worker keeps the same interface throughout verification and deletion because slot numbers can differ between interfaces.
 
-Each segment is committed to SQLite with its original PDU before any deletion. The importer rereads the slot using `AT+CMGR` and compares the complete PDU, then deletes only that slot with `AT+CMGD`. SQLite uses WAL and synchronous `FULL`. A local file lock and a device-side lock prevent concurrent instances of this importer from sharing the same modem.
+Text decoding covers GSM-7, its standard extension alphabet, UCS-2, numeric and alphanumeric senders, and multipart headers with 8-bit or 16-bit references.
+
+Each segment is committed to SQLite with its original PDU before any deletion. The importer rereads the slot, compares the complete PDU and requests deletion of that slot alone. If the modem does not confirm deletion, the worker waits for the next scan to check what remains. SQLite uses WAL and synchronous `FULL`. A local file lock and a device-side lock prevent concurrent instances of this importer from sharing the same modem.
 
 If reading, decoding, verification, or saving fails, the affected slot is retained. A deletion failure leaves the archive intact and is retried on the next scan. A scan also reconciles archived segments that have already disappeared from the device. Unsupported binary messages, compressed messages, language-shift headers, and malformed PDUs remain on the device and produce a warning in the inbox.
 
@@ -104,7 +108,7 @@ Multipart segments are grouped by device, sender, reference, part count, and a 2
 
 Deleting messages in the web interface removes their archive content. This action is blocked while any segment still awaits confirmed device cleanup. Minimal fingerprint receipts remain to prevent deleted messages from reappearing after a replay; they contain no message text after deletion. SQLite deletion is not forensic erasure of database pages or backups.
 
-Only one service instance should own the database volume. Avoid running another SMS reader or deletion tool against the modem at the same time: external tools and firmware do not honor the service's lock, and a serial modem offers no atomic compare-and-delete operation. The modem's original text/PDU mode and serial settings are restored when the session closes. The selected SMS storage remains configured on the device.
+Only one service instance should own the database volume. Avoid running another SMS reader or deletion tool against the modem at the same time: external tools and firmware do not honor the service's lock. The modem checks and deletes a slot in separate operations. QMI scans leave the serial port untouched. An AT scan restores the original text/PDU mode and serial settings when the session closes. The selected AT storage remains configured on the device.
 
 ## Health and recovery
 

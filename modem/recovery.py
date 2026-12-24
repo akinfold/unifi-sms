@@ -1,17 +1,18 @@
-"""Probe AT responses and restart a supported device over pinned SSH."""
+"""Probe QMI and AT responses and restart a supported device over pinned SSH."""
 
 import re
 import uuid
 
 from .audit import digest, trace
-from .client import ModemClient, ModemError, ModemResponseFailure
+from .client import ModemClient, ModemDualResponseFailure, ModemError, ModemResponseFailure
+from .qmi import ResponseTimeout
 from .ssh import BOOT_ID_COMMAND, read_command
 
 SUPPORTED_BOARD = "U-LTE-Pro-EU"
 
 
 class DeviceRecoveryClient(ModemClient):
-    """Keep recovery SSH available even when the modem's AT port does not answer."""
+    """Keep recovery SSH available when the modem does not answer."""
 
     def __enter__(self):
         try:
@@ -32,12 +33,20 @@ class DeviceRecoveryClient(ModemClient):
 
     def status(self):
         boot_id = self.boot_identity()
-        # Failure to open the remote port or acquire its lock is not an AT failure.
+        try:
+            self._probe_qmi()
+        except Exception as error:
+            qmi_error = error
+        else:
+            return {"healthy": True, "boot_id": boot_id}
+        # Port setup and lock acquisition must succeed before an AT timeout counts.
         self._open_port()
         try:
             lines = self._request("+CMGF?")
-        except TimeoutError:
-            raise ModemResponseFailure(boot_id=boot_id) from None
+        except ModemResponseFailure as error:
+            if isinstance(qmi_error, ResponseTimeout) and error.unanswered:
+                raise ModemDualResponseFailure(boot_id=boot_id) from None
+            raise qmi_error from None
         if not any(re.fullmatch(r"\+CMGF:\s*[01]", line) for line in lines):
             raise ModemError("The modem returned an invalid status response.")
         return {"healthy": True, "boot_id": boot_id}

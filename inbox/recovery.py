@@ -12,7 +12,7 @@ from django.core.validators import validate_email
 from django.db import transaction
 from django.utils import timezone
 from modem.audit import digest, smtp_fields, trace
-from modem.client import RESPONSE_TIMEOUT
+from modem.client import RESPONSE_TIMEOUT, ModemDualResponseFailure
 
 from . import audit
 from .balance_alerts import smtp_config
@@ -21,6 +21,7 @@ from .models import DeviceRecovery, DeviceRecoveryReport
 from .trust import trust_lock
 
 RECHECK_INTERVAL = timedelta(minutes=5)
+DUAL_TIMEOUT_CHECK = "Status check: both QMI and AT did not respond before their timeouts."
 
 
 def identity(config):
@@ -109,7 +110,8 @@ def _report(state, result):
         return
     body = "\n".join([
         "Device recovery report",
-        "Status probe: AT+CMGF? over SSH after verifying the host key and device model.",
+        "Status probes: QMI operating mode, then AT+CMGF? over pinned SSH if QMI fails.",
+        "Restart requires three consecutive QMI and AT timeouts and a fresh dual-timeout check.",
         "Restart method: /sbin/reboot over SSH. A changed boot ID confirms a restart.",
         f"Incident: {state.incident_id}",
         f"Started (UTC): {state.started_at.isoformat()}",
@@ -146,8 +148,7 @@ def _start(state, now):
 def _response_failure(error):
     from paramiko.ssh_exception import NoValidConnectionsError
 
-    # A transport failure can start retries. Only an AT timeout with a verified
-    # boot ID can authorize a restart.
+    # A transport failure can start checks but cannot count toward a restart.
     return isinstance(error, (TimeoutError, ConnectionError, NoValidConnectionsError))
 
 
@@ -160,7 +161,7 @@ def observe_status(config, *, healthy, error=None, automatic=True, timeout=RESPO
             if state and state.state != "idle":
                 if state.boot_id:
                     _entry(state, "Reboot unconfirmed: a manual check recovered status before boot ID verification.")
-                _entry(state, "Status check: valid AT response.")
+                _entry(state, "Status check: the modem responded.")
                 _complete(state, queue_refresh=False)
         return
     if not automatic:
@@ -175,12 +176,14 @@ def observe_status(config, *, healthy, error=None, automatic=True, timeout=RESPO
             return
         now = timezone.now()
         _start(state, now)
-        state.failures = 1
+        state.failures = int(isinstance(error, ModemDualResponseFailure))
         state.state = "retrying"
         state.next_check_at = now + timedelta(seconds=timeout)
-        _entry(state, "Scheduled status check: no valid AT response or SSH unavailable (failure 1 of 3).", now)
+        _entry(state, "Scheduled status check: checking QMI and AT before any restart.", now)
+        if state.failures:
+            _entry(state, DUAL_TIMEOUT_CHECK, now)
         state.save()
-        audit.event("error", "recovery_check", outcome="no_response", attempt=1,
+        audit.event("error", "recovery_check", outcome="no_response", attempt=state.failures,
                     recovery_id=str(state.incident_id))
 
 
@@ -218,7 +221,7 @@ def _check(state, config, client_factory):
 
 def _complete(state, *, queue_refresh=True):
     with transaction.atomic():
-        _report(state, "Status restored; a valid AT response was received.")
+        _report(state, "Status restored; the modem responded over QMI or AT.")
         audit.event("access", "recovery_restored", recovery_id=str(state.incident_id),
                     reboot_attempts=state.reboot_attempts)
         _reset(state)
@@ -240,10 +243,15 @@ def _finish_check(state, healthy, boot_id, error, now):
                "Reboot not confirmed: the device boot ID is unchanged.")
     if error is not None:
         audit.event("error", "recovery.probe_failed", exception=error)
-    if error is not None and not _response_failure(error):
-        _entry(state, "Status check blocked by connection, permission, trust, or local settings.")
-        if state.reboot_attempts or state.state == "waiting":
-            _report(state, "Recovery check blocked. The next check follows the five-minute retry schedule.")
+    if healthy:
+        _entry(state, "Status check: the modem responded.")
+        _complete(state)
+        return
+    if not isinstance(error, ModemDualResponseFailure):
+        state.failures = 0
+        _entry(state, "Status check blocked: both QMI and AT timeouts were not confirmed.")
+        if _response_failure(error) or state.reboot_attempts or state.state == "waiting":
+            _report(state, "Restart not attempted: both QMI and AT timeouts are required. The next check is in five minutes.")
             state.next_check_at = max(now, state.last_reboot_at + RECHECK_INTERVAL) if (
                 state.state == "booting" and state.last_reboot_at
             ) else now + RECHECK_INTERVAL
@@ -254,15 +262,10 @@ def _finish_check(state, healthy, boot_id, error, now):
         state.save()
         audit.event("error", "recovery_check", outcome="blocked")
         return
-    if healthy:
-        _entry(state, "Status check: valid AT response.")
-    elif boot_id:
-        _entry(state, "Status check: SSH verified, no AT response before the timeout.")
-    else:
-        _entry(state, "Status check: could not reach the device or verify the SSH session.")
-    if healthy:
-        _complete(state)
-        return
+    # Counts saved by earlier versions contain AT-only checks and cannot authorize a reboot.
+    if not any(item.get("detail") == DUAL_TIMEOUT_CHECK for item in state.timeline):
+        state.failures = 0
+    _entry(state, DUAL_TIMEOUT_CHECK)
     if state.state == "booting":
         _report(state, "The post-reboot check failed; status has not recovered.")
         state.state = "waiting"
@@ -283,8 +286,7 @@ def _finish_check(state, healthy, boot_id, error, now):
         state.next_check_at = timezone.now() + RECHECK_INTERVAL
         state.save()
         return
-    # The SSH connection is opened outside the transaction. Persist the last
-    # failed probe before the restart path reloads the state.
+    # Reconnect outside the transaction, then check both interfaces again before reboot.
     state.save()
     return boot_id
 
@@ -300,15 +302,37 @@ def _restart(state, config, client_factory, boot_id):
                     return
                 _entry(current, "Reboot SSH connection failed; the reboot command was not issued.")
                 _report(current, "Reboot not attempted; the next check is in five minutes.")
+                current.failures = 0
                 current.state = "waiting"
                 current.next_check_at = timezone.now() + RECHECK_INTERVAL
                 current.save()
             audit.event("error", "recovery_reboot", outcome="connection_failed")
             return
         with trust_lock():
+            if _current_state(state, config) is None:
+                return
+        restart_ready = False
+        try:
+            result = client.status()
+        except ModemDualResponseFailure as caught:
+            restart_ready = caught.boot_id == boot_id
+            error = ValueError("The device boot ID changed before the restart.")
+            healthy, observed_boot = False, ""
+        except Exception as caught:
+            error, healthy, observed_boot = caught, False, getattr(caught, "boot_id", "")
+        else:
+            error, healthy, observed_boot = None, bool(result["healthy"]), result["boot_id"]
+        with trust_lock():
+            # Recheck the opt-in and connection after the fresh network probe.
             current = _current_state(state, config)
-            if current is not None:
+            if current is None:
+                return
+            if restart_ready:
+                _entry(current, "Fresh restart check: both QMI and AT timed out on the same boot.")
                 _command_restart(current, client, boot_id)
+            else:
+                _entry(current, "Restart cancelled by the fresh QMI and AT check.")
+                _finish_check(current, healthy, observed_boot, error, timezone.now())
 
 
 def _current_state(state, config):

@@ -18,6 +18,7 @@ import re
 import socket
 import socketserver
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -208,6 +209,8 @@ class FakeModem:
         self.listener.settimeout(0.5)
         self.port = self.listener.getsockname()[1]
         self.slots = {7: PDU}
+        self.qmi = False
+        self.qmi_reads = 0
         self.commands = []
         self.errors = []
         self.delete_callbacks = 0
@@ -253,6 +256,21 @@ class FakeModem:
                 channel.sendall(b"LTE Pro\n")
                 channel.send_exit_status(0)
                 channel.close()
+            elif "/tmp/unifi-sms-qmi." in command:
+                # Consume the helper without executing a MIPS binary on the test host.
+                length = int(re.search(r"head -c ([0-9]+)", command)[1])
+                channel.settimeout(15)
+                while length:
+                    block = channel.recv(min(65536, length))
+                    if not block:
+                        return
+                    length -= len(block)
+                if self.qmi:
+                    self.serve_qmi(channel)
+                else:
+                    channel.send_exit_status(1)
+            elif "/sys/class/usbmisc/cdc-wdm0/device/net" in command:
+                channel.send_exit_status(1)
             else:
                 self.serve_modem_channel(channel)
         except Exception as error:
@@ -260,6 +278,64 @@ class FakeModem:
                 self.errors.append(f"{type(error).__name__}: {error}")
         finally:
             channel.close()
+
+    def serve_qmi(self, channel):
+        def read(size):
+            data = bytearray()
+            while len(data) < size:
+                part = channel.recv(size - len(data))
+                if not part:
+                    check(not data, "Truncated QMI request")
+                    return b""
+                data.extend(part)
+            return bytes(data)
+
+        while header := read(6):
+            marker, size, direction, service, cid = struct.unpack("<BHBBB", header)
+            check((marker, direction) == (1, 0), "Invalid QMUX header")
+            layout = "<BHHH" if service else "<BBHH"
+            raw = read(size - 5)
+            flags, tx, message, length = struct.unpack_from(layout, raw)
+            fields = raw[struct.calcsize(layout):]
+            check(not flags and length == len(fields), "Invalid QMI request")
+            value = self.qmi_value(service, message, fields)
+            result = bytes.fromhex("02040000000000")
+            if value is not None:
+                result += struct.pack("<BH", 1, len(value)) + value
+            body = struct.pack(layout, 2 if service else 1, tx, message, len(result)) + result
+            channel.sendall(struct.pack("<BHBBB", 1, len(body) + 5, 128, service, cid) + body)
+
+    def qmi_value(self, service, message, fields):
+        if service == 0:
+            if message == 0x22:
+                return bytes([fields[-1], 7])
+            check(message in (0xFF00, 0x23), "Unexpected proxy operation")
+            return None
+        if (service, message) == (2, 0x24):
+            return b"15550001111"
+        if (service, message) == (3, 0x24):
+            return b"\x01\x00\x02\x02\x01\x08"
+        check(service == 5, "Unexpected QMI service")
+        if message == 0x33:
+            return bytes(2)
+        if message == 0x31:
+            check(fields.hex() in ("010100001101000012010001", "010100001101000112010001"),
+                  "Unexpected storage or message filter")
+            if self.slots and fields[7] == 1:
+                return struct.pack("<IIB", 1, 7, 1)
+            return bytes(4)
+        if message == 0x22:
+            check(fields.hex() == "010500000700000010010001", "Unexpected read slot")
+            self.qmi_reads += 1
+            pdu = bytes.fromhex(self.slots[7])
+            return struct.pack("<BBH", 1, 6, len(pdu)) + pdu
+        check(message == 0x24 and fields.hex() == "010100001004000700000012010001",
+              "Expected an indexed deletion of one verified slot")
+        check(self.qmi_reads >= 2, "Slot was not reread before deletion")
+        self.before_delete(7)
+        del self.slots[7]
+        self.delete_callbacks += 1
+        return None
 
     def serve_modem_channel(self, channel):
         channel.settimeout(15)
@@ -283,6 +359,8 @@ class FakeModem:
                         response = ["+CMGF: 1"]
                     elif command in ("+CMGF=0", "+CMGF=1", '+CPMS="SM"'):
                         response = []
+                    elif command == "!GSTATUS?":
+                        response = ["System mode: LTE  PS state: Detached"]
                     elif command == "+CNUM":
                         response = ['+CNUM: 1,"+15550001111",145']
                     elif command == "+CMGL=4":
@@ -323,7 +401,7 @@ class FakeModem:
     def before_delete(self, slot):
         check(slot == 7, "Unexpected synthetic modem slot")
         try:
-            # A separate SQLite connection proves the archive transaction committed before CMGD.
+            # A separate SQLite connection must see the archive before either deletion command.
             db = sqlite3.connect(str(settings.DATABASES["default"]["NAME"]), timeout=5)
             try:
                 message = db.execute(
@@ -409,6 +487,7 @@ def main():
         private_buffer = io.StringIO()
         client_key.write_private_key(private_buffer)
         fake = FakeModem(client_key)
+        fake.qmi = "--qmi" in sys.argv
         host_key_line = f"{fake.host_key.get_name()} {fake.host_key.get_base64()}"
         fingerprint = save_known_host("127.0.0.1", fake.port, host_key_line)
         DeviceSettings.objects.update_or_create(
@@ -450,10 +529,13 @@ def main():
             fake.delete_callbacks == 1 and not fake.slots,
             "The validated modem slot was not deleted exactly once",
         )
-        check(
-            fake.commands.index("+CMGR=7") < fake.commands.index("+CMGD=7"),
-            "Modem slot was deleted before the verification read",
-        )
+        if fake.qmi:
+            check(not fake.commands and fake.qmi_reads >= 2, "QMI import issued AT commands")
+        else:
+            check(
+                fake.commands.index("+CMGR=7") < fake.commands.index("+CMGD=7"),
+                "Modem slot was deleted before the verification read",
+            )
         sync = SyncStatus.objects.get(pk=1)
         check(sync.state == "ok" and sync.succeeded_at is not None, "Sync did not report success")
         check(
@@ -529,12 +611,13 @@ def main():
             flush=True,
         )
 
-        deletes_before = fake.commands.count("+CMGD=7")
         worker()
-        check(
-            fake.commands.count("+CMGD=7") == deletes_before == 1 and fake.delete_callbacks == 1,
-            "No-op worker deleted a modem slot again",
-        )
+        check(fake.delete_callbacks == 1, "No-op worker deleted a modem slot again")
+        if fake.qmi:
+            check(not fake.commands, "QMI repeat scan issued AT commands")
+            print("PASS: QMI verified the archived PDU and deleted one slot without AT", flush=True)
+        else:
+            check(fake.commands.count("+CMGD=7") == 1, "Unexpected AT deletion count")
         check(
             Message.objects.count() == 1
             and Receipt.objects.count() == 1
@@ -570,6 +653,7 @@ if __name__ == "__main__":
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qmi", action="store_true", help="Emulate a QMI proxy and reject any AT command")
     parser.add_argument(
         "--image", required=True, help="Locally available image to test; never pulled"
     )
@@ -615,10 +699,13 @@ def main():
             "python",
             args.image,
             "-",
+            *(["--qmi"] if args.qmi else []),
             input=RUNTIME,
         )
         if output:
             print(output)
+        if args.qmi:
+            require("PASS: QMI verified" in output, "Missing QMI import result")
         for marker in (
             "PASS: migration, pinned Paramiko SSH, real modem command flow, committed-before-delete archive, and SMTP retry",
             "PASS: SMTP retry delivered one complete Unicode email with correct envelope, headers, and SMS metadata",

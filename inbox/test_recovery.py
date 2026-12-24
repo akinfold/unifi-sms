@@ -6,7 +6,9 @@ from unittest.mock import MagicMock, patch
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from modem.recovery import DeviceRecoveryClient, ModemResponseFailure
+from modem.client import ATRejected, ModemDualResponseFailure, ModemResponseFailure
+from modem.qmi import ProtocolError, Rejected, ResponseTimeout
+from modem.recovery import DeviceRecoveryClient
 
 from . import audit, recovery
 from .connection import get_connection
@@ -36,7 +38,7 @@ class RecoveryTests(TestCase):
         self.client = MagicMock()
         self.client.__enter__.return_value = self.client
         self.client.__exit__.return_value = False
-        self.client.status.side_effect = ModemResponseFailure(boot_id=BOOT_A)
+        self.client.status.side_effect = ModemDualResponseFailure(boot_id=BOOT_A)
         self.client.reboot.return_value = True
         self.factory = MagicMock(return_value=self.client)
 
@@ -44,7 +46,7 @@ class RecoveryTests(TestCase):
         recovery.configure(self.config, enabled=True, recipient="owner@example.invalid")
 
     def fail_first(self):
-        recovery.observe_status(self.config, healthy=False, error=ModemResponseFailure())
+        recovery.observe_status(self.config, healthy=False, error=ModemDualResponseFailure())
 
     def due(self):
         DeviceRecovery.objects.update(next_check_at=timezone.now() - timedelta(seconds=1))
@@ -72,7 +74,8 @@ class RecoveryTests(TestCase):
         state.refresh_from_db()
         self.assertEqual(state.reboot_attempts, 1)
         self.assertEqual(state.failures, 3)
-        self.assertEqual(sum("no AT response" in event["detail"] for event in state.timeline), 2)
+        self.assertEqual(sum(event["detail"] == recovery.DUAL_TIMEOUT_CHECK for event in state.timeline), 3)
+        self.assertEqual(self.client.status.call_count, 3)
         self.assertGreater(state.next_check_at, timezone.now() + timedelta(seconds=110))
         self.assertEqual(DeviceRecoveryReport.objects.count(), 0)
         recovery.tick(self.config, client_factory=self.factory)
@@ -149,14 +152,14 @@ class RecoveryTests(TestCase):
         self.client.phone_numbers.side_effect = ModemResponseFailure()
         self.client.device_model.return_value = "U-LTE-Pro-EU"
         refresh_phone(self.factory, self.config)
-        self.assertEqual(DeviceRecovery.objects.get().failures, 1)
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
         attempts = self.client.phone_numbers.call_count
         refresh_phone(self.factory, self.config)
         self.assertEqual(self.client.phone_numbers.call_count, attempts)
         request_phone_refresh()
         refresh_phone(self.factory, self.config)
         self.assertEqual(self.client.phone_numbers.call_count, attempts + 1)
-        self.assertEqual(DeviceRecovery.objects.get().failures, 1)
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
 
     def test_disable_and_connection_change_cancel_delayed_restart(self):
         self.enable()
@@ -217,11 +220,116 @@ class RecoveryTests(TestCase):
     def test_missing_boot_id_prevents_restart(self):
         self.enable()
         self.fail_first()
-        self.client.status.side_effect = ModemResponseFailure()
+        self.client.status.side_effect = ModemDualResponseFailure()
         self.due()
         self.due()
         self.client.reboot.assert_not_called()
         self.assertIn("boot ID could not be verified", DeviceRecoveryReport.objects.get().body)
+
+    def test_generic_initial_timeout_does_not_count_as_dual_failure(self):
+        self.enable()
+        recovery.observe_status(self.config, healthy=False, error=ModemResponseFailure())
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
+        self.due()
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.assertEqual(DeviceRecovery.objects.get().failures, 2)
+        self.due()
+        self.client.reboot.assert_called_once_with(expected_boot_id=BOOT_A)
+
+    def test_nondual_timeouts_clear_previous_failure_count(self):
+        self.enable()
+        self.fail_first()
+        self.due()
+        self.client.status.side_effect = TimeoutError()
+        self.due()
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
+        self.due()
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
+        self.client.status.side_effect = ModemDualResponseFailure(boot_id=BOOT_A)
+        self.due()
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.due()
+        self.client.reboot.assert_called_once()
+
+    def test_legacy_at_only_failure_count_requires_three_new_dual_checks(self):
+        self.enable()
+        self.fail_first()
+        DeviceRecovery.objects.update(failures=7, timeline=[{"at": timezone.now().isoformat(),
+                                                          "detail": "Legacy AT-only failure."}])
+        self.due()
+        self.assertEqual(DeviceRecovery.objects.get().failures, 1)
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.due()
+        self.client.reboot.assert_called_once()
+
+    def test_fresh_response_prevents_restart_after_three_dual_failures(self):
+        self.enable()
+        self.fail_first()
+        self.client.status.side_effect = [
+            ModemDualResponseFailure(boot_id=BOOT_A),
+            ModemDualResponseFailure(boot_id=BOOT_A),
+            {"healthy": True, "boot_id": BOOT_A},
+        ]
+        self.due()
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.assertEqual(DeviceRecovery.objects.get().state, "idle")
+        self.assertIn("Restart cancelled", DeviceRecoveryReport.objects.get().body)
+
+    def test_fresh_rejection_or_transport_error_prevents_restart(self):
+        self.enable()
+        for error in (Rejected(1), PermissionError(), TimeoutError(),
+                      ModemResponseFailure(boot_id=BOOT_A),
+                      ModemDualResponseFailure(boot_id=BOOT_B), ModemDualResponseFailure()):
+            with self.subTest(error=type(error).__name__, boot_id=getattr(error, "boot_id", "")):
+                self.fail_first()
+                self.client.status.side_effect = [
+                    ModemDualResponseFailure(boot_id=BOOT_A),
+                    ModemDualResponseFailure(boot_id=BOOT_A), error,
+                ]
+                self.due()
+                self.due()
+                self.client.reboot.assert_not_called()
+                state = DeviceRecovery.objects.get()
+                self.assertEqual(state.failures, 0)
+                recovery.disable()
+                self.enable()
+
+    def test_disable_during_fresh_probe_prevents_restart(self):
+        self.enable()
+        self.fail_first()
+        count = 0
+
+        def probe():
+            nonlocal count
+            count += 1
+            if count == 3:
+                recovery.disable()
+            raise ModemDualResponseFailure(boot_id=BOOT_A)
+
+        self.client.status.side_effect = probe
+        self.due()
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.assertFalse(DeviceRecovery.objects.get().enabled)
+
+    def test_fresh_ssh_connection_failure_discards_previous_failure_count(self):
+        self.enable()
+        self.fail_first()
+        self.due()
+        self.factory.side_effect = [self.client, TimeoutError()]
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
+        self.factory.side_effect = None
+        self.due()
+        self.due()
+        self.client.reboot.assert_not_called()
+        self.due()
+        self.client.reboot.assert_called_once()
 
     def test_configuration_requires_valid_recipient_and_smtp(self):
         with self.assertRaises(ValueError):
@@ -278,7 +386,7 @@ class RecoveryTests(TestCase):
 
         def disable_during_probe():
             recovery.disable()
-            raise ModemResponseFailure(boot_id=BOOT_A)
+            raise ModemDualResponseFailure(boot_id=BOOT_A)
 
         self.client.status.side_effect = disable_during_probe
         self.due()
@@ -293,7 +401,8 @@ class RecoveryTests(TestCase):
         self.due()
         self.due()
         self.client.reboot.assert_not_called()
-        self.assertIn("Restart not attempted", DeviceRecoveryReport.objects.get().body)
+        self.assertIn("Restart not attempted", DeviceRecoveryReport.objects.last().body)
+        self.assertEqual(DeviceRecovery.objects.get().failures, 0)
 
     def test_timeline_is_bounded_and_sent_reports_expire_without_losing_pending_mail(self):
         self.enable()
@@ -325,6 +434,7 @@ class RecoveryTransportTests(TestCase):
             known_hosts="/synthetic/known_hosts",
         )
         client._ssh = MagicMock()
+        client._probe_qmi = MagicMock(side_effect=ResponseTimeout())
         return client
 
     def test_reboot_checks_model_and_boot_id_in_single_command(self):
@@ -355,8 +465,8 @@ class RecoveryTransportTests(TestCase):
         client = self.make_client()
         with patch.object(client, "boot_identity", return_value=BOOT_A), \
                 patch.object(client, "_read_line", return_value="__UNIFI_SMS_READY__"), \
-                patch.object(client, "_request", side_effect=TimeoutError()), \
-                self.assertRaises(ModemResponseFailure) as result:
+                patch.object(client, "_request", side_effect=ModemResponseFailure()), \
+                self.assertRaises(ModemDualResponseFailure) as result:
             client.status()
         self.assertEqual(result.exception.boot_id, BOOT_A)
 
@@ -367,6 +477,58 @@ class RecoveryTransportTests(TestCase):
                 patch.object(client, "_request", return_value=["+CMGF: 0"]) as request:
             self.assertEqual(client.status(), {"healthy": True, "boot_id": BOOT_A})
         request.assert_called_once_with("+CMGF?")
+
+    def test_qmi_success_does_not_open_at_port(self):
+        client = self.make_client()
+        client._probe_qmi.side_effect = None
+        with patch.object(client, "boot_identity", return_value=BOOT_A), \
+                patch.object(client, "_open_port") as open_port:
+            self.assertEqual(client.status(), {"healthy": True, "boot_id": BOOT_A})
+        open_port.assert_not_called()
+
+    def test_qmi_error_and_valid_at_response_prevent_restart(self):
+        for error in (ResponseTimeout(), Rejected(1), ProtocolError(), TimeoutError(), PermissionError()):
+            with self.subTest(error=type(error).__name__):
+                client = self.make_client()
+                client._probe_qmi.side_effect = error
+                with patch.object(client, "boot_identity", return_value=BOOT_A), \
+                        patch.object(client, "_open_port"), \
+                        patch.object(client, "_request", return_value=["+CMGF: 1"]):
+                    self.assertEqual(client.status(), {"healthy": True, "boot_id": BOOT_A})
+
+    def test_only_confirmed_qmi_status_timeout_qualifies_as_dual_timeout(self):
+        for error in (Rejected(1), ProtocolError(), TimeoutError(), PermissionError()):
+            with self.subTest(error=type(error).__name__):
+                client = self.make_client()
+                client._probe_qmi.side_effect = error
+                with patch.object(client, "boot_identity", return_value=BOOT_A), \
+                        patch.object(client, "_open_port"), \
+                        patch.object(client, "_request", side_effect=ModemResponseFailure()), \
+                        self.assertRaises(type(error)) as result:
+                    client.status()
+                self.assertNotIsInstance(result.exception, ModemDualResponseFailure)
+
+    def test_at_setup_failure_cannot_count_as_dual_timeout(self):
+        client = self.make_client()
+        with patch.object(client, "boot_identity", return_value=BOOT_A), \
+                patch.object(client, "_open_port", side_effect=TimeoutError()), \
+                patch.object(client, "_request") as request, self.assertRaises(TimeoutError) as result:
+            client.status()
+        request.assert_not_called()
+        self.assertNotIsInstance(result.exception, ModemDualResponseFailure)
+
+    def test_partial_or_rejected_at_response_cannot_count_as_dual_timeout(self):
+        partial = ModemResponseFailure()
+        partial.unanswered = False
+        for error in (partial, ATRejected("ERROR"), TimeoutError()):
+            with self.subTest(error=type(error).__name__):
+                client = self.make_client()
+                with patch.object(client, "boot_identity", return_value=BOOT_A), \
+                        patch.object(client, "_open_port"), \
+                        patch.object(client, "_request", side_effect=error), \
+                        self.assertRaises(Exception) as result:
+                    client.status()
+                self.assertNotIsInstance(result.exception, ModemDualResponseFailure)
 
     def test_malformed_at_response_does_not_confirm_recovery(self):
         client = self.make_client()

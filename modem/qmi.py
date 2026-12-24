@@ -1,4 +1,4 @@
-"""Run WMS requests over the modem host's existing libqmi proxy."""
+"""Run modem requests over the modem host's existing libqmi proxy."""
 
 import contextlib
 import re
@@ -15,9 +15,15 @@ from .ssh import command_deadline
 _BRIDGE = Path(__file__).parent / "qmi_bridge" / "qmi-bridge-mips"
 _CTL = 0
 _DMS = 2
+_NAS = 3
 _WMS = 5
+_VOICE = 9
 _RAW_SEND = 0x0020
-_RESPONSE = {_CTL: 1, _DMS: 2, _WMS: 2}
+_RESPONSE = {_CTL: 1, _DMS: 2, _NAS: 2, _WMS: 2, _VOICE: 2}
+
+
+class ResponseTimeout(TimeoutError):
+    """No response bytes arrived after the modem request was sent."""
 
 
 class ProtocolError(ValueError):
@@ -58,27 +64,48 @@ class WMS:
         self.timeout = timeout
         self.transaction = 0
         self.clients = {}
+        self.indications = []
+        self._received = False
+        self._wms_ready = False
+
+    def _next_transaction(self, service):
+        # CTL uses one byte, even after a long series of WMS reads.
+        return self.transaction % (255 if service == _CTL else 65535) + 1
 
     def _read(self, size, deadline):
         data = bytearray()
         while len(data) < size:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if self._received:
+                    raise ProtocolError("Incomplete QMI response")
                 raise TimeoutError("QMI response timed out")
             self.channel.settimeout(remaining)
-            chunk = self.channel.recv(size - len(data))
+            try:
+                chunk = self.channel.recv(size - len(data))
+            except (OSError, EOFError) as error:
+                if self._received:
+                    raise ProtocolError("Incomplete QMI response") from error
+                if isinstance(error, TimeoutError):
+                    raise ResponseTimeout("QMI response timed out") from None
+                raise
             if not chunk:
-                raise ProtocolError("QMI proxy closed")
+                if self._received:
+                    raise ProtocolError("Incomplete QMI response")
+                raise EOFError("QMI proxy closed")
+            self._received = True
             data.extend(chunk)
         return data
 
     @parameterized("qmi.request", lambda self, service, message, fields=b"": {
         "protocol": "qmi", "service": service, "message_code": message,
-        "transaction": self.transaction + 1, "payload_id": digest(fields),
+        "transaction": self._next_transaction(service), "payload_id": digest(fields),
         "payload_bytes": len(fields), "timeout": self.timeout,
     })
     def request(self, service, message, fields=b""):
-        self.transaction += 1
+        self.transaction = self._next_transaction(service)
+        self.indications.clear()
+        self._received = False
         cid = 0 if service == _CTL else self.clients[service]
         deadline = time.monotonic() + self.timeout
         self.channel.settimeout(self.timeout)
@@ -95,6 +122,11 @@ class WMS:
             if len(body) < header:
                 raise ProtocolError("Incomplete QMI response")
             flags, tx, msg, length = struct.unpack_from(layout, body)
+            if service == _VOICE and flags == 4 and msg == 0x003E:
+                if length != len(body) - header or len(self.indications) >= 8:
+                    raise ProtocolError("Invalid USSD indication")
+                self.indications.append((service, msg, _fields(body[header:])))
+                continue
             if (flags, tx, msg) != (_RESPONSE[service], self.transaction, message):
                 continue
             if length != len(body) - header:
@@ -115,21 +147,33 @@ class WMS:
             raise ProtocolError("Invalid QMI client ID")
         self.clients[service] = allocation[1]
 
-    def open(self):
+    def ensure_client(self, service):
+        if service not in self.clients:
+            self._allocate(service)
+
+    def open(self, *, messaging=True):
         self.request(_CTL, 0xFF00, _tlv(1, b"/dev/cdc-wdm0"))
-        self._allocate(_WMS)
+        if messaging:
+            self.ensure_messaging()
+
+    def ensure_messaging(self):
+        if self._wms_ready:
+            return
+        self.ensure_client(_WMS)
         routes = self.request(_WMS, 0x0033).get(1, b"")
         if len(routes) < 2 or len(routes) != 2 + 4 * int.from_bytes(routes[:2], "little"):
             raise ProtocolError("Invalid WMS route list")
+        self._wms_ready = True
 
     def subscriber_number(self):
-        self._allocate(_DMS)
+        self.ensure_client(_DMS)
         number = self.request(_DMS, 0x0024).get(1, b"").decode("ascii")
         if re.fullmatch(r"\+?[1-9][0-9]{1,14}", number):
             return "+" + number.lstrip("+")
         return ""
 
     def close(self):
+        self.timeout = min(self.timeout, 2)
         for service, cid in self.clients.items():
             with contextlib.suppress(Exception):
                 self.request(_CTL, 0x0023, _tlv(1, bytes([service, cid])))
@@ -159,7 +203,7 @@ class WMS:
 
 
 @contextlib.contextmanager
-def open_wms(ssh, timeout, device, *, startup_timeout=35):
+def open_wms(ssh, timeout, device, *, startup_timeout=35, messaging=True):
     # Upload the helper inside a private directory. The shell removes it on exit.
     binary = _BRIDGE.read_bytes()
     if not 0 < len(binary) <= 8 * 1024 * 1024:
@@ -189,15 +233,16 @@ chmod 700 "$tmp/bridge" || exit 1
     channel = None
     wms = None
     try:
-        with command_deadline(ssh, startup_timeout) as deadline:
-            channel = ssh.get_transport().open_session(timeout=max(0.001, deadline - time.monotonic()))
+        # A stalled bridge must not close the SSH lock or the AT fallback.
+        channel = ssh.get_transport().open_session(timeout=startup_timeout)
+        with command_deadline(channel, startup_timeout) as deadline:
             channel.settimeout(max(0.001, deadline - time.monotonic()))
             with trace("ssh.qmi.start", protocol="ssh", command_type="qmi_bridge",
                        device_id=digest(device), payload_bytes=len(binary), timeout=startup_timeout):
                 channel.exec_command(script)
                 channel.sendall(binary)
         wms = WMS(channel, timeout)
-        wms.open()
+        wms.open(messaging=messaging)
         yield wms
     finally:
         if wms is not None:

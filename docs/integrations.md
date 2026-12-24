@@ -61,7 +61,9 @@ After setup and MCP opt-in, the MCP server lists `send_sms` and `get_sms_send_st
 
 A send request uses the profile and permissions in effect when it was queued. If they change before submission, the worker rejects the request. Requests that spend five minutes in the queue expire. The worker makes at most one submission per request. A network retry with the same idempotency key retrieves the existing request.
 
-If you run UniFi SMS from source and need QMI, build the optional bridge with Go. The Docker image includes it. AT sending is available wherever the modem supports it.
+The Docker image includes the QMI bridge. If you run UniFi SMS from source, build the bridge with Go to enable the primary modem interface. The worker can use AT when QMI is unavailable. Without the bridge, the worker cannot confirm a QMI timeout and will never reboot the device automatically.
+
+The sending wizard offers QMI profiles first. Each outgoing SMS uses the profile verified for that SIM. If the selected interface fails, the worker never resubmits the SMS through another interface. Run the wizard again to change a saved AT profile to QMI.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath \

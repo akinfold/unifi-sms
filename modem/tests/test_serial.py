@@ -124,6 +124,7 @@ class SerialSessionTests(unittest.TestCase):
                 with (
                     patch("paramiko.SSHClient", return_value=ssh),
                     patch.object(client, "_remote_script", return_value=script),
+                    patch("modem.client.open_wms", side_effect=OSError("No QMI proxy")),
                 ):
                     with client:
                         self.assertEqual(client.balance_subscriber_number(), "+15550102001")

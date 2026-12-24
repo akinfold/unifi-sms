@@ -1,4 +1,4 @@
-"""Serialize modem AT commands through one locked SSH session."""
+"""Use QMI and a serial AT fallback under one modem lock."""
 
 import csv
 import hashlib
@@ -8,11 +8,14 @@ import time
 from contextlib import ExitStack
 from io import StringIO
 
+from . import qmi_info
 from .audit import at_fields, at_rejection, digest, parameterized, trace
 from .balance import BalanceReplyTimeout, balance_pdu, parse_cusd, service_provider_name, ussd_code
 from .lte_statistics import TRAFFIC_COMMAND, parse_traffic_counters, parse_signal_quality
 from .outbound import OutboundError, OutboundSimChanged, OutboundUnknown, submit_pdu
-from .qmi import open_wms
+from .qmi import Rejected, ResponseTimeout, _DMS, open_wms
+from .qmi_storage import QmiStorage
+from .qmi_ussd import prepare_ussd, request_ussd
 from .ssh import MODEL_COMMAND, SSHCommandError, command_deadline, read_command
 
 
@@ -33,9 +36,18 @@ RESPONSE_TIMEOUT = 15
 
 
 class ModemResponseFailure(TimeoutError):
-    def __init__(self, *, boot_id=""):
+    def __init__(self, *, boot_id="", unanswered=True):
         super().__init__("The modem did not return a valid AT response.")
         self.boot_id = boot_id
+        self.unanswered = unanswered
+
+
+class ModemDualResponseFailure(ModemResponseFailure):
+    """Both status requests timed out after their transports were ready."""
+
+    def __init__(self, *, boot_id=""):
+        super().__init__(boot_id=boot_id)
+        self.args = ("Neither QMI nor AT returned a modem status response before the timeout.",)
 
 
 class ModemError(RuntimeError):
@@ -86,7 +98,7 @@ class ModemClient:
     """Keep the modem lock across reads and deletions in one SSH context.
 
     Authentication uses only the selected credential. The host key must match
-    supplied known_hosts data. A failed command is never retried automatically.
+    supplied known_hosts data. Never replay a submission on another interface.
     """
 
     def __init__(
@@ -132,6 +144,15 @@ class ModemClient:
         self._channel = None
         self._buffer = b""
         self._original_mode = None
+        self._resources = ExitStack()
+        self._reset_interfaces()
+
+    def _reset_interfaces(self):
+        self._wms = None
+        self._qmi_unavailable = False
+        self._storage_client = None
+        self._at_storage = False
+        self._at_sms_ready = False
 
     @staticmethod
     def _slot(slot: int) -> int:
@@ -148,6 +169,13 @@ class ModemClient:
         try:
             self._connect()
             self._open_port()
+            return self
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def _prepare_at_sms(self):
+        if not self._at_sms_ready:
             lines = self._request("+CMGF?")
             modes = [re.fullmatch(r"\+CMGF:\s*([01])", line) for line in lines]
             self._original_mode = next((int(match[1]) for match in modes if match), None)
@@ -155,10 +183,39 @@ class ModemClient:
                 raise ModemError("Missing modem message mode")
             self._request("+CMGF=0")
             self._request(f'+CPMS="{self.storage}"')
-            return self
-        except Exception:
-            self.__exit__(None, None, None)
-            raise
+            self._at_sms_ready = True
+
+    def _qmi(self):
+        """Keep one bridge per locked session and allocate services on demand."""
+        if self._ssh is None or self._qmi_unavailable:
+            raise ModemError("QMI is unavailable")
+        if self._wms is None:
+            try:
+                with trace("qmi.connect", protocol="qmi", timeout=self.timeout):
+                    self._wms = self._resources.enter_context(
+                        open_wms(self._ssh, self.timeout, self.device, messaging=False)
+                    )
+            except Exception:
+                self._qmi_unavailable = True
+                raise
+        return self._wms
+
+    def _messaging(self):
+        wms = self._qmi()
+        wms.ensure_messaging()
+        return wms
+
+    def _dms(self):
+        try:
+            wms = self._qmi()
+            wms.ensure_client(_DMS)
+        except ResponseTimeout:
+            # A silent proxy or failed allocation is not evidence of modem silence.
+            raise ModemError("Could not establish a QMI status session") from None
+        return wms
+
+    def _probe_qmi(self):
+        return qmi_info.operating_mode(self._dms())
 
     def _connect(self):
         import paramiko
@@ -216,6 +273,8 @@ class ModemClient:
                         raise ModemError("The modem port is unavailable.")
 
     def __exit__(self, exc_type, exc_value, traceback):
+        self._resources.close()
+        self._reset_interfaces()
         channel = self._channel
         self._channel = None
         if channel is not None:
@@ -271,13 +330,15 @@ cleanup() {{
 }}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-old=$(stty -F "$device" -g) || exit 1
-stty -F "$device" raw -echo || exit 1
-cat "$device" &
-reader=$!
 printf '{_READY}\\n'
 while IFS= read -r command; do
     if [ "$command" = EXIT ]; then break; fi
+    if [ -z "$reader" ]; then
+        old=$(stty -F "$device" -g) || exit 1
+        stty -F "$device" raw -echo || exit 1
+        cat "$device" &
+        reader=$!
+    fi
     if [ -n "$prompt" ]; then
         case "$command" in
             DATA:*)
@@ -366,6 +427,7 @@ done
 
     @parameterized("at.command", lambda self, command: {**at_fields(command), "timeout": self.timeout})
     def _request(self, command: str) -> list[str]:
+        waiting = False
         try:
             if self._channel is None:
                 raise ModemError("Modem session is closed")
@@ -375,8 +437,11 @@ done
             while self._read_line(deadline, budget) != _BEGIN:
                 pass
             lines = []
+            waiting = True
             while True:
                 line = self._read_line(deadline, budget).strip()
+                if line:
+                    waiting = False
                 if not line or line == "AT" + command:
                     continue
                 if line == "OK":
@@ -385,12 +450,27 @@ done
                     raise ATRejected(line)
                 lines.append(line)
         except TimeoutError as error:
-            raise ModemResponseFailure() from error
+            raise ModemResponseFailure(unanswered=waiting and not self._buffer.strip()) from error
 
     def phone_numbers(self) -> list[str]:
-        """Read subscriber numbers stored on the SIM; return an empty list if absent."""
+        """Prefer the DMS number and use CNUM when DMS cannot supply one."""
+        silent = False
+        try:
+            number = self._dms().subscriber_number()
+            if number:
+                return [number]
+        except ResponseTimeout:
+            silent = True
+        except Exception:
+            pass
+        try:
+            lines = self._request("+CNUM")
+        except ModemResponseFailure as error:
+            if silent and error.unanswered:
+                raise ModemDualResponseFailure() from None
+            raise
         numbers = []
-        for line in self._request("+CNUM"):
+        for line in lines:
             if line.startswith("+CMTI:"):
                 continue
             if not line.startswith("+CNUM:"):
@@ -422,16 +502,14 @@ done
             numbers = []
         if len(numbers) == 1:
             return numbers[0]
-        if not numbers:
-            try:
-                with open_wms(self._ssh, self.timeout, self.device) as wms:
-                    return wms.subscriber_number()
-            except Exception:
-                pass
         return ""
 
     def balance_carrier_name(self):
         """Read the optional service provider name stored on the SIM."""
+        try:
+            return qmi_info.carrier_name(self._qmi())
+        except Exception:
+            pass
         try:
             lines = self._request("+CRSM=176,28486,0,0,17")
             for line in lines:
@@ -443,6 +521,10 @@ done
         return ""
 
     def _sim_identity(self):
+        try:
+            return qmi_info.sim_identity(self._qmi())
+        except Exception:
+            pass
         try:
             lines = self._request("+CCID")
         except ATRejected:
@@ -461,6 +543,10 @@ done
         raise OutboundError("Could not identify the SIM.")
 
     def _sms_center(self):
+        try:
+            return qmi_info.sms_center(self._qmi())
+        except Exception:
+            pass
         for line in self._request("+CSCA?"):
             match = re.fullmatch(r'\+CSCA:\s*"(\+?)([0-9]{1,20})",\s*(129|145|161)', line)
             if match:
@@ -473,22 +559,21 @@ done
             sim = self._sim_identity()
             try:
                 numbers = self.phone_numbers()
-            except ATRejected:
+            except (ModemError, TimeoutError):
                 numbers = []
             phone = next((n for n in numbers if re.fullmatch(r"\+[1-9][0-9]{1,14}", n)), "")
             profiles = []
             try:
+                self._messaging()
+                self._sms_center()
+                profiles.extend(["qmi_ims_off", "qmi_ims_on"])
+            except Exception:
+                pass
+            # This discovery screen also tests whether AT can be offered as a backup.
+            try:
                 self._request("+CMGS=?")
                 profiles.append("at_pdu")
-            except ATRejected:
-                pass
-            try:
-                self._sms_center()
-                with open_wms(self._ssh, self.timeout, self.device) as wms:
-                    profiles[:0] = ["qmi_ims_off", "qmi_ims_on"]
-                    if not phone:
-                        phone = wms.subscriber_number()
-            except Exception:
+            except (ModemError, TimeoutError):
                 pass
             return sim, profiles, phone
         except Exception:
@@ -499,6 +584,10 @@ done
             raise OutboundSimChanged("The SIM has changed. Test the current SIM before sending.")
 
     def _home_network(self) -> str:
+        try:
+            return qmi_info.home_network(self._qmi())
+        except Exception:
+            pass
         try:
             # EF_AD byte 4 gives the MNC length that CIMI leaves ambiguous.
             for line in self._request("+CRSM=176,28589,0,0,4"):
@@ -536,12 +625,20 @@ done
                 if (isinstance(timeout, bool) or not isinstance(timeout, (float, int))
                         or not 1 <= timeout <= max_timeout):
                     raise ValueError("Invalid USSD timeout.")
-                self._request("+CUSD=?")
+                try:
+                    wms = self._qmi()
+                    prepare_ussd(wms)
+                except Exception:
+                    wms = None
+                    self._request("+CUSD=?")
                 self._check_sim(expected_sim)
-                return self._request_ussd(
-                    code, min(timeout, 60), sms_reply=transport == "code",
-                    on_start=on_ussd_start if transport == "ussd" else None,
-                )
+                options = {
+                    "sms_reply": transport == "code",
+                    "on_start": on_ussd_start if transport == "ussd" else None,
+                }
+                if wms is not None:
+                    return request_ussd(wms, code, min(timeout, 60), **options)
+                return self._request_ussd(code, min(timeout, 60), **options)
             if transport != "sms":
                 raise OutboundError("This balance profile has no modem request.")
             selected = "qmi_ims_off" if sms_profile is None else sms_profile
@@ -552,22 +649,21 @@ done
                 self._check_sim(expected_sim)
                 self._send_at(pdu)
             else:
-                with ExitStack() as stack:
-                    try:
-                        qmi_pdu = balance_pdu(
-                            profile.get("destination"), profile.get("text", ""), self._sms_center()
-                        )
-                        wms = stack.enter_context(open_wms(self._ssh, self.timeout, self.device))
-                    except Exception:
-                        if sms_profile is not None:
-                            raise
-                        wms = None
-                    self._check_sim(expected_sim)
-                    # Only preparation can choose another route. A send is never replayed.
-                    if wms is None:
-                        self._send_at(pdu)
-                    else:
-                        wms.send(qmi_pdu, selected == "qmi_ims_on")
+                try:
+                    wms = self._messaging()
+                    qmi_pdu = balance_pdu(
+                        profile.get("destination"), profile.get("text", ""), self._sms_center()
+                    )
+                except Exception:
+                    if sms_profile is not None:
+                        raise
+                    wms = None
+                self._check_sim(expected_sim)
+                # Only preparation can choose another route. A send is never replayed.
+                if wms is None:
+                    self._send_at(pdu)
+                else:
+                    wms.send(qmi_pdu, selected == "qmi_ims_on")
             return None
         except (OutboundError, OutboundUnknown, ValueError):
             raise
@@ -689,10 +785,10 @@ done
                 return self._send_at(pdu)
             if profile not in ("qmi_ims_off", "qmi_ims_on"):
                 raise OutboundError("Unsupported sending profile.")
+            wms = self._messaging()
             pdu = submit_pdu(phone, text, self._sms_center())
-            with open_wms(self._ssh, self.timeout, self.device) as wms:
-                self._check_sim(expected_sim)
-                return wms.send(pdu, profile == "qmi_ims_on")
+            self._check_sim(expected_sim)
+            return wms.send(pdu, profile == "qmi_ims_on")
         except (OutboundError, OutboundUnknown):
             raise
         except Exception:
@@ -703,6 +799,7 @@ done
         "payload_bytes": len(pdu), "timeout": self.timeout,
     })
     def _send_at(self, pdu):
+        self._prepare_at_sms()
         deadline = time.monotonic() + self.timeout
         budget = [0]
         command = f"+CMGS={len(pdu) - 1 - pdu[0]}"
@@ -769,12 +866,32 @@ done
 
     def signal_quality(self) -> dict[str, float]:
         try:
+            return qmi_info.signal_quality(self._qmi())
+        except Exception:
+            pass
+        try:
             return parse_signal_quality(self._request("!GSTATUS?"))
         except ATRejected:
             return {}
 
     def list_pdus(self) -> dict[int, str]:
-        """Return every stored PDU, keyed by its modem slot."""
+        """Pin the storage interface before exposing slot numbers to the importer."""
+        if self._storage_client is not None:
+            return self._storage_client.list_pdus()
+        if not self._at_storage:
+            try:
+                storage = QmiStorage(self._messaging(), self.storage)
+            except Exception:
+                storage = None
+            if storage is not None:
+                try:
+                    found = storage.list_pdus()
+                except (Rejected, OSError, EOFError):
+                    pass
+                else:
+                    self._storage_client = storage
+                    return found
+        self._prepare_at_sms()
         lines = self._request("+CMGL=4")
         found = {}
         slot = None
@@ -793,11 +910,16 @@ done
                 raise ModemError("Unexpected CMGL response")
         if slot is not None:
             raise ModemError("Missing PDU after CMGL header")
+        self._at_storage = True
         return found
 
     def read_pdu(self, slot: int) -> str | None:
         """Read one slot; return None only when the modem reports it missing."""
         slot = self._slot(slot)
+        if self._storage_client is not None:
+            return self._storage_client.read_pdu(slot)
+        if not self._at_storage:
+            raise ModemError("List messages before reading a storage slot")
         try:
             lines = self._request(f"+CMGR={slot}")
         except ModemError as exc:
@@ -820,4 +942,8 @@ done
     def delete(self, slot: int) -> None:
         """Delete one validated slot once; an ambiguous result is not retried."""
         slot = self._slot(slot)
+        if self._storage_client is not None:
+            return self._storage_client.delete(slot)
+        if not self._at_storage:
+            raise ModemError("List messages before deleting a storage slot")
         self._request(f"+CMGD={slot}")

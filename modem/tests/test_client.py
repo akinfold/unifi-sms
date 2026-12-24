@@ -26,7 +26,10 @@ class FakeChannel:
 
 class ClientTests(unittest.TestCase):
     def client(self):
-        return ModemClient("example.invalid", 22, "user", "key", "known_hosts")
+        client = ModemClient("example.invalid", 22, "user", "key", "known_hosts")
+        # These parser tests start with a selected AT storage.
+        client._at_storage = client._at_sms_ready = True
+        return client
 
     def test_fragmented_cmgl_with_echo_and_urc(self):
         client = self.client()

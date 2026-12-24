@@ -1,6 +1,5 @@
 import hashlib
 import unittest
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from modem.client import ATRejected, ModemClient
@@ -38,6 +37,7 @@ class SubmissionTests(unittest.TestCase):
         self.client = ModemClient("example.invalid", 22, "sms", "key", "known_hosts")
 
     def setup_session(self, *responses):
+        self.client._at_sms_ready = True
         data = b"".join(b"__UNIFI_SMS_BEGIN__\n" + response for response in responses)
         self.client._channel = FakeChannel(data)
         return self.client._channel
@@ -55,7 +55,7 @@ class SubmissionTests(unittest.TestCase):
             channel = self.setup_session(*responses, f"+CCID: {ICCID}\r\nOK\r\n".encode())
             wms = Mock()
             with (
-                patch("modem.client.open_wms", return_value=nullcontext(wms)),
+                patch.object(self.client, "_messaging", return_value=wms),
                 self.assertRaises(OutboundSimChanged),
             ):
                 self.client.send_sms(profile, PHONE, "hello", expected_sim="other")
@@ -88,14 +88,13 @@ class SubmissionTests(unittest.TestCase):
 
     def test_discovery_never_submits(self):
         wms = Mock()
-        wms.subscriber_number.return_value = PHONE
         channel = self.setup_session(
             f"+CCID: {ICCID}\r\nOK\r\n".encode(),
-            b"OK\r\n",
-            b"OK\r\n",
+            f'+CNUM: "","{PHONE}",145\r\nOK\r\n'.encode(),
             b'+CSCA: "+12345",145\r\nOK\r\n',
+            b"OK\r\n",
         )
-        with patch("modem.client.open_wms", return_value=nullcontext(wms)):
+        with patch.object(self.client, "_messaging", return_value=wms):
             self.assertEqual(self.client.outbound_capabilities(), (
                 SIM, ["qmi_ims_off", "qmi_ims_on", "at_pdu"], PHONE
             ))
@@ -113,7 +112,7 @@ class SubmissionTests(unittest.TestCase):
             wms = Mock()
             wms.send.return_value = "19"
             self.setup_session(b'+CSCA: "+12345",145\r\nOK\r\n', f"+CCID: {ICCID}\r\nOK\r\n".encode())
-            with patch("modem.client.open_wms", return_value=nullcontext(wms)):
+            with patch.object(self.client, "_messaging", return_value=wms):
                 self.assertEqual(self.client.send_sms(profile, PHONE, "hello", expected_sim=SIM), "19")
             wms.send.assert_called_once_with(bytes.fromhex("04912143F5" + PDU[2:]), ims)
 
