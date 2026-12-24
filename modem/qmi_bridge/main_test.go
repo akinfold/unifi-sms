@@ -89,9 +89,10 @@ func TestBridgeConnectFailure(t *testing.T) {
 		}
 		return nil, errors.New("private connection detail")
 	}
-	code := runBridge(io.NopCloser(strings.NewReader("")), io.Discard, &diagnostics, dial)
-	if code != 1 {
-		t.Fatalf("exit code = %d, want 1", code)
+	var output bytes.Buffer
+	code := runBridge(io.NopCloser(strings.NewReader("")), &output, &diagnostics, dial)
+	if code != 1 || output.Len() != 0 {
+		t.Fatalf("failed dial returned %d and wrote %d bytes", code, output.Len())
 	}
 	requireRecords(t, diagnostics.contents(), []stageRecord{{"start", 0}, {"connect_failed", 0}})
 }
@@ -105,6 +106,12 @@ func TestBridgeTransparentExchange(t *testing.T) {
 	response := []byte{255, 0, 2, 10, 13}
 	forwarded := make(chan struct{})
 	var output, diagnostics lockedBuffer
+	ready := make(chan struct{})
+	output.onWrite = func(chunk string) {
+		if chunk == "QMI1 READY\n" {
+			close(ready)
+		}
+	}
 	diagnostics.onWrite = func(line string) {
 		if strings.HasPrefix(line, "QMI1 request_forwarded ") {
 			close(forwarded)
@@ -126,6 +133,13 @@ func TestBridgeTransparentExchange(t *testing.T) {
 	}()
 	senderDone := make(chan error, 1)
 	go func() {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			sender.Close()
+			senderDone <- errors.New("bridge did not signal readiness")
+			return
+		}
 		_, err := sender.Write(request)
 		senderDone <- err
 	}()
@@ -136,7 +150,7 @@ func TestBridgeTransparentExchange(t *testing.T) {
 	if err := <-senderDone; err != nil {
 		t.Fatal(err)
 	}
-	if code != 0 || !bytes.Equal([]byte(output.contents()), response) {
+	if code != 0 || output.contents() != "QMI1 READY\n"+string(response) {
 		t.Fatalf("exit code = %d, output = %q", code, output.contents())
 	}
 	records := parseDiagnostics(t, diagnostics.contents())
@@ -192,6 +206,12 @@ func (c *stubConn) SetReadDeadline(time.Time) error   { return nil }
 func (c *stubConn) SetWriteDeadline(time.Time) error  { return nil }
 
 func TestBridgeStreamFailures(t *testing.T) {
+	failAfterReady := checkWriter{write: func(p []byte) (int, error) {
+		if string(p) == readyMarker {
+			return len(p), nil
+		}
+		return 0, errors.New("response write failed")
+	}}
 	cases := []struct {
 		name     string
 		input    io.Reader
@@ -203,7 +223,9 @@ func TestBridgeStreamFailures(t *testing.T) {
 		{"stdin", errorReader{}, nil, nil, io.Discard, []stageRecord{{"stdin_failed", 0}}},
 		{"proxy_write", strings.NewReader("request"), nil, errorWriter{}, io.Discard, []stageRecord{{"request_received", 7}, {"proxy_write_failed", 0}}},
 		{"proxy_read", nil, errorReader{}, nil, io.Discard, []stageRecord{{"proxy_read_failed", 0}}},
-		{"stdout", nil, strings.NewReader("response"), nil, errorWriter{}, []stageRecord{{"response_received", 8}, {"stdout_failed", 0}}},
+		{"ready", nil, nil, nil, errorWriter{}, []stageRecord{{"stdout_failed", 0}}},
+		{"short_ready", nil, nil, nil, shortWriter{}, []stageRecord{{"stdout_failed", 0}}},
+		{"stdout", nil, strings.NewReader("response"), nil, failAfterReady, []stageRecord{{"response_received", 8}, {"stdout_failed", 0}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,6 +242,11 @@ func TestBridgeStreamFailures(t *testing.T) {
 			code := runBridge(source, tc.output, &diagnostics, func(string, string, time.Duration) (net.Conn, error) { return conn, nil })
 			if code != 1 {
 				t.Fatalf("exit code = %d, want 1", code)
+			}
+			select {
+			case <-conn.closed:
+			default:
+				t.Fatal("proxy remains open after stream failure")
 			}
 			if conn.deadline.Before(before.Add(2*time.Minute)) || conn.deadline.After(time.Now().Add(2*time.Minute)) {
 				t.Fatalf("unexpected proxy deadline: %v", conn.deadline)

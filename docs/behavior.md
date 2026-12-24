@@ -32,7 +32,9 @@ A successful empty response clears the previous number. Changing the configured 
 
 ## QMI connection retries
 
-The worker opens a QMI session through a bridge on the device. If the initial CTL Open request (`0xFF00`) times out without receiving a single byte, the worker closes that channel and tries once more before falling back to AT. The retry starts a new bridge and opens a new socket to `qmi-proxy` on a fresh channel of the same SSH connection. The worker keeps the device lock throughout both attempts.
+The worker uploads a bridge to the device over SSH. Once the bridge connects to `qmi-proxy`, it writes `QMI1 READY` followed by a newline to standard output. The upload and the wait for this confirmation share a 35-second deadline. If the confirmation is missing, incomplete or invalid, the worker closes the channel without sending a QMI request. It can still use AT.
+
+After the worker receives the full confirmation, it starts the response timer and sends CTL Open (`0xFF00`). If this request times out without receiving a single byte, the worker closes that channel and tries once more before falling back to AT. The retry starts a new bridge and opens a new socket to `qmi-proxy` on a fresh channel of the same SSH connection. The worker keeps the device lock throughout both attempts.
 
 Each attempt has its own response timeout. Two silent attempts take about 30 seconds in addition to bridge startup. A partial reply, an explicit rejection or a closed channel ends the attempt without a retry. The worker reuses a working session. This retry never repeats an SMS submission, deletion, USSD request or other service command. A timeout while opening QMI cannot count toward an automatic reboot.
 
@@ -68,7 +70,7 @@ To bound resource use, the service inspects up to 128 KiB of a request body read
 
 ### Trace a QMI connection
 
-Filter `requests.log` by request ID and group events by `attempt` (1 or 2). A successful `ssh.qmi.start` means the SSH client sent the helper. Look for `qmi.connect` for the outcome of the whole connection attempt and `qmi.retry` for the decision to retry.
+Filter `requests.log` by request ID and group events by `attempt` (1 or 2). A successful `ssh.qmi.start` means the SSH client sent the helper. A successful `qmi.ready` means the client received the full confirmation from the bridge. If `qmi.ready` fails, check the bridge phases before investigating modem response times. Look for `qmi.connect` for the outcome of the whole connection attempt and `qmi.retry` for the decision to retry.
 
 Each `qmi.bridge` event identifies one phase. The helper reports `start`, `connected` to the proxy, `request_received` from SSH, `request_forwarded` to the proxy and `response_received` from the proxy. The service records each phase once. It collects available events after opening the session and during cleanup. Use `elapsed_ms` for the time since the helper started and `bytes` for the size of the first chunk at that phase.
 

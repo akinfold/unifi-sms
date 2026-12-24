@@ -18,7 +18,7 @@ This check runs in ordinary CI and release validation before either registry rec
 
 ## SMS cycle gate
 
-With `--qmi`, the simulator accepts the first CTL Open request and withholds its reply for one response timeout. The check requires a single retry on a new SSH channel under the same device lock. It verifies the bridge phases for both attempts in the log and checks that the worker imports both stores without sending AT commands.
+With `--qmi`, the simulator sends the bridge readiness confirmation in two parts on each channel. It checks that the worker waits for both parts before sending CTL Open. The simulator accepts the first CTL Open request and withholds its reply for one response timeout. The check requires a single retry on a new SSH channel under the same device lock. It verifies the bridge phases for both attempts in the log and checks that the worker imports both stores without sending AT commands.
 
 CI runs the candidate image in a disposable container with networking disabled. A simulated LTE Pro accepts real SSH connections with a pinned host key and serves synthetic SMS through the modem command protocol. A local SMTP server captures the email. Both servers use the container's loopback interface; the check needs no device, mail account, or registry credentials.
 

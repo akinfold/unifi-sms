@@ -12,8 +12,8 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from modem.audit import at_fields, digest, failure_fields, trace
 from modem.client import ATRejected, ModemClient
 from modem.outbound import OutboundError
-from modem.qmi import ResponseTimeout, WMS, open_wms
-from modem.tests.test_qmi import OPEN, Proxy, response
+from modem.qmi import ProtocolError, ResponseTimeout, WMS, open_wms
+from modem.tests.test_qmi import OPEN, Proxy, READY, response
 
 from .audit import current_id, operation
 from .discovery import discover_devices
@@ -73,6 +73,7 @@ class OutgoingAuditTests(SimpleTestCase):
         ssh = Mock()
         channel = ssh.get_transport().open_session.return_value
         proxy = Proxy(OPEN[:1])
+        proxy.pending.extend(READY)
         channel.sendall.side_effect = lambda data: None if data == b"bridge" else proxy.sendall(data)
         channel.recv.side_effect = proxy.recv
         channel.recv_stderr_ready.side_effect = [True, True, False, True, False]
@@ -97,6 +98,8 @@ class OutgoingAuditTests(SimpleTestCase):
             "start", "connected", "request_forwarded", "response_received", "proxy_read_failed",
         ])
         self.assertTrue(all(p["attempt"] == 2 for p in phases))
+        readiness = [e["fields"] for e in requests if e["action"] == "qmi.ready"]
+        self.assertEqual([(e["attempt"], e["status"]) for e in readiness], [(2, "started"), (2, "succeeded")])
         self.assertEqual(phases[1]["elapsed_ms"], 1.234)
         self.assertEqual(phases[2]["bytes"], 28)
         self.assertEqual([e["fields"] for e in errors if e["action"] == "qmi.bridge"], [phases[-1]])
@@ -106,10 +109,30 @@ class OutgoingAuditTests(SimpleTestCase):
         for raw in ["private-text", "QMI1 ", proxy.sent[0]]:
             self.assertNotIn(raw, output)
 
+    def test_invalid_marker_is_logged_without_its_contents(self):
+        ssh = Mock()
+        channel = ssh.get_transport().open_session.return_value
+        channel.recv.return_value = b"private-raw"
+        channel.recv_stderr_ready.return_value = False
+        with (
+            patch("modem.qmi._BRIDGE") as bridge,
+            patch("sys.__stderr__", new_callable=io.StringIO) as stderr,
+            operation("test.qmi") as request_id,
+        ):
+            bridge.read_bytes.return_value = b"bridge"
+            with self.assertRaises(ProtocolError), open_wms(ssh, 15, "/dev/ttyUSB2"):
+                self.fail("Invalid marker accepted")
+        requests = self.entries("requests")
+        errors = self.entries("error")
+        failures = [e for e in errors if e["action"] == "qmi.ready"]
+        self.assertEqual([(e["request_id"], e["fields"]["status"]) for e in failures], [(request_id, "failed")])
+        self.assertFalse(any(e["action"] == "qmi.request" for e in requests))
+        self.assertNotIn("private-raw", json.dumps(requests + errors) + stderr.getvalue())
+
     def test_noisy_stderr_is_bounded_and_preserves_a_silent_open_timeout(self):
         ssh = Mock()
         channel = ssh.get_transport().open_session.return_value
-        channel.recv.side_effect = TimeoutError()
+        channel.recv.side_effect = [READY, TimeoutError()]
         channel.recv_stderr_ready.return_value = True
         channel.recv_stderr.side_effect = lambda size: b"x" * size
         with patch("modem.qmi._BRIDGE") as bridge, operation("test.qmi"):

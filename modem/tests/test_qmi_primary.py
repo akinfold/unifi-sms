@@ -11,7 +11,7 @@ from modem.outbound import OutboundUnknown
 from modem.qmi import ProtocolError, Rejected, ResponseTimeout, WMS
 from modem.recovery import DeviceRecoveryClient
 from modem.tests.test_outbound import ICCID, PHONE, SIM
-from modem.tests.test_qmi import OPEN, Proxy, SUCCESS, response
+from modem.tests.test_qmi import OPEN, Proxy, READY, SUCCESS, response
 
 
 class BridgeRetryTests(unittest.TestCase):
@@ -30,13 +30,14 @@ class BridgeRetryTests(unittest.TestCase):
         channel = Mock()
         channel.recv_stderr_ready.return_value = False
         proxy = Proxy(replies)
+        proxy.pending.extend(READY)
         channel.sendall.side_effect = lambda data: None if data == b"bridge" else proxy.sendall(data)
         channel.recv.side_effect = proxy.recv
         return channel
 
     def test_silent_open_restarts_bridge_and_reuses_second_channel(self):
         first = self.channel("")
-        first.recv.side_effect = TimeoutError()
+        first.recv.side_effect = [READY, TimeoutError()]
         second = self.channel(
             OPEN[0], response(0, 0, 2, 0x22, SUCCESS + "0102000206"),
             response(2, 6, 3, 0x24, SUCCESS + "010b00" + PHONE.lstrip("+").encode().hex()),
@@ -59,7 +60,7 @@ class BridgeRetryTests(unittest.TestCase):
     def test_two_silent_opens_fall_back_once_per_locked_session(self):
         channels = [self.channel(""), self.channel("")]
         for channel in channels:
-            channel.recv.side_effect = TimeoutError()
+            channel.recv.side_effect = [READY, TimeoutError()]
         self.open_session.side_effect = channels
         self.at.side_effect = [[f'+CNUM: "","{PHONE}",145'], ["+CMGF: 0"], [], [], []]
         self.assertEqual(self.client.phone_numbers(), [PHONE])
@@ -69,6 +70,28 @@ class BridgeRetryTests(unittest.TestCase):
             channel.close.assert_called_once()
         self.assertEqual(self.at.call_args_list[0], call("+CNUM"))
         self.serial.close.assert_not_called()
+
+    def test_startup_failure_never_sends_ctl_open_or_retries(self):
+        for replies, expected in [
+            ([TimeoutError()], TimeoutError),
+            ([b"Q", TimeoutError()], TimeoutError),
+            ([b""], EOFError),
+            ([b"QMI1", b""], EOFError),
+            ([b"QMI1 WRONG"], ProtocolError),
+        ]:
+            with self.subTest(replies=replies):
+                self.client._reset_interfaces()
+                channel = self.channel()
+                channel.recv.side_effect = replies
+                self.open_session.reset_mock()
+                self.open_session.return_value = channel
+                with self.assertRaises(expected) as raised:
+                    self.client._qmi()
+                self.assertNotIsInstance(raised.exception, ResponseTimeout)
+                channel.sendall.assert_called_once_with(b"bridge")
+                channel.close.assert_called_once()
+                self.open_session.assert_called_once()
+                self.serial.close.assert_not_called()
 
     def test_partial_open_eof_rejection_and_upload_timeout_do_not_retry(self):
         for failure, expected in [
@@ -81,7 +104,7 @@ class BridgeRetryTests(unittest.TestCase):
                 self.client._reset_interfaces()
                 channel = self.channel(response(0, 0, 1, 0xFF00, "02040001003800"))
                 if failure:
-                    channel.recv.side_effect = failure
+                    channel.recv.side_effect = [READY, *failure]
                 elif failure == []:
                     channel.sendall.side_effect = TimeoutError()
                 self.open_session.reset_mock()
