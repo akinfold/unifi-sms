@@ -7,7 +7,7 @@ import struct
 import time
 from pathlib import Path
 
-from .audit import digest, parameterized, trace
+from .audit import digest, event, parameterized, trace
 from .outbound import OutboundError, OutboundUnknown
 from .ssh import command_deadline
 
@@ -60,9 +60,10 @@ def _fields(raw):
 
 
 class WMS:
-    def __init__(self, channel, timeout):
+    def __init__(self, channel, timeout, *, attempt=1):
         self.channel = channel
         self.timeout = timeout
+        self.attempt = attempt
         self.transaction = 0
         self.clients = {}
         self.indications = []
@@ -99,7 +100,7 @@ class WMS:
         return data
 
     @parameterized("qmi.request", lambda self, service, message, fields=b"": {
-        "protocol": "qmi", "service": service, "message_code": message,
+        "protocol": "qmi", "attempt": self.attempt, "service": service, "message_code": message,
         "transaction": self._next_transaction(service), "payload_id": digest(fields),
         "payload_bytes": len(fields), "timeout": self.timeout,
     })
@@ -203,8 +204,51 @@ class WMS:
             raise OutboundUnknown("The modem did not confirm submission.") from None
 
 
+class _BridgeDiagnostics:
+    # Keep remote stderr separate from QMI frames. Never log shell or runtime output.
+    _line = re.compile(rb"QMI1 ([a-z_]{1,24}) ([0-9]{1,10}) ([0-9]{1,6})")
+    _phases = {
+        "start", "connected", "request_received", "request_forwarded", "response_received",
+        "connect_failed", "stdin_failed", "proxy_write_failed", "proxy_read_failed", "stdout_failed",
+    }
+
+    def __init__(self, attempt):
+        self.attempt = attempt
+        self.pending = b""
+        self.remaining = 2048
+        self.seen = set()
+
+    def drain(self, channel):
+        # A missing or broken diagnostic stream must not change the modem operation.
+        with contextlib.suppress(Exception):
+            while self.remaining > 0 and channel.recv_stderr_ready():
+                chunk = channel.recv_stderr(self.remaining)
+                if not chunk:
+                    break
+                self.remaining -= len(chunk)
+                *lines, self.pending = (self.pending + chunk).split(b"\n")
+                for line in lines:
+                    self._record(line)
+
+    def _record(self, line):
+        match = self._line.fullmatch(line)
+        if not match:
+            return
+        phase = match[1].decode("ascii")
+        if phase not in self._phases or phase in self.seen or int(match[3]) > 32768:
+            return
+        self.seen.add(phase)
+        failed = phase.endswith("_failed")
+        fields = dict(protocol="qmi", attempt=self.attempt, phase=phase,
+                      elapsed_ms=int(match[2]) / 1000, bytes=int(match[3]),
+                      status="failed" if failed else "succeeded")
+        event("requests", "qmi.bridge", **fields)
+        if failed:
+            event("error", "qmi.bridge", **fields)
+
+
 @contextlib.contextmanager
-def open_wms(ssh, timeout, device, *, startup_timeout=35, messaging=True):
+def open_wms(ssh, timeout, device, *, startup_timeout=35, messaging=True, attempt=1):
     # Upload the helper inside a private directory. The shell removes it on exit.
     binary = _BRIDGE.read_bytes()
     if not 0 < len(binary) <= 8 * 1024 * 1024:
@@ -233,23 +277,30 @@ chmod 700 "$tmp/bridge" || exit 1
 """
     channel = None
     wms = None
+    diagnostics = _BridgeDiagnostics(attempt)
     try:
         # A stalled bridge must not close the SSH lock or the AT fallback.
         channel = ssh.get_transport().open_session(timeout=startup_timeout)
         with command_deadline(channel, startup_timeout) as deadline:
             channel.settimeout(max(0.001, deadline - time.monotonic()))
             with trace("ssh.qmi.start", protocol="ssh", command_type="qmi_bridge",
-                       device_id=digest(device), payload_bytes=len(binary), timeout=startup_timeout):
+                       device_id=digest(device), payload_bytes=len(binary), timeout=startup_timeout,
+                       attempt=attempt):
                 channel.exec_command(script)
                 channel.sendall(binary)
-        wms = WMS(channel, timeout)
+        wms = WMS(channel, timeout, attempt=attempt)
         wms.open(messaging=messaging)
+        diagnostics.drain(channel)
         yield wms
     finally:
         if wms is not None:
             with contextlib.suppress(Exception):
                 wms.close()
         if channel is not None:
+            diagnostics.drain(channel)
+            if not diagnostics.seen:
+                event("requests", "qmi.bridge", protocol="qmi", attempt=attempt,
+                      phase="unobserved", status="unavailable")
             with contextlib.suppress(Exception):
                 channel.shutdown_write()
             with contextlib.suppress(Exception):

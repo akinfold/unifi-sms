@@ -11,7 +11,102 @@ from modem.outbound import OutboundUnknown
 from modem.qmi import ProtocolError, Rejected, ResponseTimeout, WMS
 from modem.recovery import DeviceRecoveryClient
 from modem.tests.test_outbound import ICCID, PHONE, SIM
-from modem.tests.test_qmi import Proxy, SUCCESS, response
+from modem.tests.test_qmi import OPEN, Proxy, SUCCESS, response
+
+
+class BridgeRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.client = ModemClient("example.invalid", 22, "user", "key", "known_hosts")
+        self.client._ssh = Mock()
+        self.client._channel = Mock(closed=True)
+        self.serial = self.client._channel
+        self.open_session = self.client._ssh.get_transport().open_session
+        self.at = self.enterContext(patch.object(self.client, "_request", return_value=[]))
+        bridge = self.enterContext(patch("modem.qmi._BRIDGE"))
+        bridge.read_bytes.return_value = b"bridge"
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def channel(self, *replies):
+        channel = Mock()
+        channel.recv_stderr_ready.return_value = False
+        proxy = Proxy(replies)
+        channel.sendall.side_effect = lambda data: None if data == b"bridge" else proxy.sendall(data)
+        channel.recv.side_effect = proxy.recv
+        return channel
+
+    def test_silent_open_restarts_bridge_and_reuses_second_channel(self):
+        first = self.channel("")
+        first.recv.side_effect = TimeoutError()
+        second = self.channel(
+            OPEN[0], response(0, 0, 2, 0x22, SUCCESS + "0102000206"),
+            response(2, 6, 3, 0x24, SUCCESS + "010b00" + PHONE.lstrip("+").encode().hex()),
+            response(0, 0, 4, 0x23, SUCCESS),
+        )
+        self.open_session.side_effect = [first, second]
+        second.exec_command.side_effect = lambda _: first.close.assert_called_once()
+        self.assertEqual(self.client.phone_numbers(), [PHONE])
+        self.assertIs(self.client._qmi().channel, second)
+        self.assertEqual(self.open_session.call_count, 2)
+        self.assertEqual(first.sendall.call_count, 2)
+        self.assertEqual(first.sendall.call_args_list, second.sendall.call_args_list[:2])
+        first.shutdown_write.assert_called_once()
+        self.serial.close.assert_not_called()
+        self.client._ssh.close.assert_not_called()
+        self.at.assert_not_called()
+        self.client._resources.close()
+        second.close.assert_called_once()
+
+    def test_two_silent_opens_fall_back_once_per_locked_session(self):
+        channels = [self.channel(""), self.channel("")]
+        for channel in channels:
+            channel.recv.side_effect = TimeoutError()
+        self.open_session.side_effect = channels
+        self.at.side_effect = [[f'+CNUM: "","{PHONE}",145'], ["+CMGF: 0"], [], [], []]
+        self.assertEqual(self.client.phone_numbers(), [PHONE])
+        self.assertEqual(self.client.list_pdus(), {})
+        self.assertEqual(self.open_session.call_count, 2)
+        for channel in channels:
+            channel.close.assert_called_once()
+        self.assertEqual(self.at.call_args_list[0], call("+CNUM"))
+        self.serial.close.assert_not_called()
+
+    def test_partial_open_eof_rejection_and_upload_timeout_do_not_retry(self):
+        for failure, expected in [
+            ([b"\x01", TimeoutError()], ProtocolError),
+            ([b""], EOFError),
+            (None, Rejected),
+            ([], TimeoutError),
+        ]:
+            with self.subTest(failure=failure):
+                self.client._reset_interfaces()
+                channel = self.channel(response(0, 0, 1, 0xFF00, "02040001003800"))
+                if failure:
+                    channel.recv.side_effect = failure
+                elif failure == []:
+                    channel.sendall.side_effect = TimeoutError()
+                self.open_session.reset_mock()
+                self.open_session.return_value = channel
+                with self.assertRaises(expected):
+                    self.client._qmi()
+                self.open_session.assert_called_once()
+                channel.close.assert_called_once()
+
+    def test_allocation_timeout_does_not_restart_the_bridge(self):
+        channel = self.channel(OPEN[0], "")
+        receive = channel.recv.side_effect
+
+        def until_allocation(size):
+            if channel.sendall.call_count >= 3:
+                raise TimeoutError()
+            return receive(size)
+
+        channel.recv.side_effect = until_allocation
+        self.open_session.return_value = channel
+        self.at.side_effect = ModemResponseFailure()
+        with self.assertRaises(ModemResponseFailure) as result:
+            self.client.phone_numbers()
+        self.assertNotIsInstance(result.exception, ModemDualResponseFailure)
+        self.open_session.assert_called_once()
 
 
 class PrimaryTests(unittest.TestCase):
@@ -43,7 +138,7 @@ class PrimaryTests(unittest.TestCase):
             call(2, 0x3C), call(3, 0x25), call(3, 0x39), call(3, 0x24), call(3, 0x4F),
         ])
         self.open.assert_called_once_with(
-            self.client._ssh, self.client.timeout, self.client.device, messaging=False
+            self.client._ssh, self.client.timeout, self.client.device, messaging=False, attempt=1
         )
         self.wms.ensure_messaging.assert_not_called()
         self.at.assert_not_called()
@@ -228,6 +323,22 @@ class PrimaryTests(unittest.TestCase):
 
 
 class StatusTests(unittest.TestCase):
+    def test_two_open_timeouts_and_silent_at_do_not_authorize_reboot(self):
+        client = DeviceRecoveryClient("example.invalid", 22, "user", "key", "known_hosts")
+        client._ssh = Mock()
+        self.addCleanup(client.__exit__, None, None, None)
+        with (
+            patch("modem.client.open_wms", side_effect=ResponseTimeout()) as opened,
+            patch.object(client, "boot_identity", return_value="boot"),
+            patch.object(client, "_open_port"),
+            patch.object(client, "_request", side_effect=ModemResponseFailure()) as at,
+        ):
+            with self.assertRaises(ModemError) as failure:
+                client.status()
+        self.assertNotIsInstance(failure.exception, ModemDualResponseFailure)
+        self.assertEqual([c.kwargs["attempt"] for c in opened.call_args_list], [1, 2])
+        at.assert_called_once_with("+CMGF?")
+
     def test_recovery_probes_dms_without_allocating_wms_or_using_at(self):
         channel = Proxy([
             response(0, 0, 1, 0x22, SUCCESS + "0102000206"),

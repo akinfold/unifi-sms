@@ -30,6 +30,12 @@ If a check fails, the inbox keeps the last saved number and labels it as outdate
 
 A successful empty response clears the previous number. Changing the configured device address or SSH port uses a separate cached result. Reading the number does not change the number stored on the SIM. Model checks run independently of SIM number checks. If the model cannot be read, the inbox keeps its saved value and shows that the update failed.
 
+## QMI connection retries
+
+The worker opens a QMI session through a bridge on the device. If the initial CTL Open request (`0xFF00`) times out without receiving a single byte, the worker closes that channel and tries once more before falling back to AT. The retry starts a new bridge and opens a new socket to `qmi-proxy` on a fresh channel of the same SSH connection. The worker keeps the device lock throughout both attempts.
+
+Each attempt has its own response timeout. Two silent attempts take about 30 seconds in addition to bridge startup. A partial reply, an explicit rejection or a closed channel ends the attempt without a retry. The worker reuses a working session. This retry never repeats an SMS submission, deletion, USSD request or other service command. A timeout while opening QMI cannot count toward an automatic reboot.
+
 ## Automatic device recovery
 
 Automatic recovery is off by default. To enable it, first trust the device in **Settings → Device** and configure an SMTP server and sender in **Settings → Email forwarding**. Open **Settings → Recovery**, enter a report address, select **Enable automatic reboot over SSH**, and save. This setting applies only to the trusted connection. If the connection changes, review the new device before enabling recovery again.
@@ -59,6 +65,16 @@ Each event has an ISO 8601 UTC timestamp, an event ID, and a request ID. Use the
 Logs include routes, methods, status codes, timings, and parameters. The service omits credentials and uses HMAC-SHA-256 fingerprints for sensitive values such as phone numbers, message text, addresses, and unrecognized fields. It fingerprints raw diagnostic messages and records exception types and stack locations. The local fingerprint key stays out of the download. Treat downloaded logs as private operational data.
 
 To bound resource use, the service inspects up to 128 KiB of a request body read by the application, limits nested fields and lists, and shortens oversized records to a summary. Each log rotates at 1 MiB under `DATA_DIR/logs`. Entries expire after seven days. If a log reaches 64 MiB first, the service removes its oldest segments. The service also writes the same protected events to standard error, which Docker captures. Standard output remains available for command results. The supplied Docker configurations limit Docker's separate JSON logs to seven files of 10 MB each. Existing installations retain their own Docker logging settings until you recreate the container with the updated configuration.
+
+### Trace a QMI connection
+
+Filter `requests.log` by request ID and group events by `attempt` (1 or 2). A successful `ssh.qmi.start` means the SSH client sent the helper. Look for `qmi.connect` for the outcome of the whole connection attempt and `qmi.retry` for the decision to retry.
+
+Each `qmi.bridge` event identifies one phase. The helper reports `start`, `connected` to the proxy, `request_received` from SSH, `request_forwarded` to the proxy and `response_received` from the proxy. The service records each phase once. It collects available events after opening the session and during cleanup. Use `elapsed_ms` for the time since the helper started and `bytes` for the size of the first chunk at that phase.
+
+For example, if attempt 1 ends at `request_forwarded` and `qmi.request` times out, the bridge wrote to the proxy socket and reported no reply. This alone cannot establish whether the modem received the request. If attempt 2 reaches `response_received`, check `qmi.connect` to confirm that the reply opened the session.
+
+Connection and I/O failures also appear in `error.log` with a phase such as `connect_failed` or `proxy_write_failed`. The service accepts only known phase names and numeric measurements. It discards raw stderr and QMI payloads. The phase `unobserved` means the service received no valid bridge diagnostics.
 
 ## LTE statistics
 

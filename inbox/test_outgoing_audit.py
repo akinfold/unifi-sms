@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from modem.audit import at_fields, digest, failure_fields, trace
 from modem.client import ATRejected, ModemClient
 from modem.outbound import OutboundError
-from modem.qmi import WMS
+from modem.qmi import ResponseTimeout, WMS, open_wms
 from modem.tests.test_qmi import OPEN, Proxy, response
 
 from .audit import current_id, operation
@@ -67,6 +68,58 @@ class OutgoingAuditTests(SimpleTestCase):
         self.assertEqual(rejected["fields"]["message_code"], 32)
         self.assertEqual(rejected["fields"]["transaction"], 4)
         self.assertNotIn("private-message-content", json.dumps(self.entries("requests")))
+
+    def test_bridge_records_only_known_phases_and_numbers_across_stderr_reads(self):
+        ssh = Mock()
+        channel = ssh.get_transport().open_session.return_value
+        proxy = Proxy(OPEN[:1])
+        channel.sendall.side_effect = lambda data: None if data == b"bridge" else proxy.sendall(data)
+        channel.recv.side_effect = proxy.recv
+        channel.recv_stderr_ready.side_effect = [True, True, False, True, False]
+        channel.recv_stderr.side_effect = [
+            b"shell private-text\nQMI1 start 4 0\nQMI1 connec",
+            b"ted 1234 0\nQMI1 forged 1 1\nQMI1 connected 4 0\nQMI1 stdin_failed 5 999999\n"
+            b"QMI1 request_forwarded 2000 28\nQMI1 response_received 5000 19\n",
+            b"QMI1 proxy_read_failed 8000 0\nQMI1 stdout_failed 999 0 private-text\n",
+        ]
+        with (
+            patch("modem.qmi._BRIDGE") as bridge,
+            patch("sys.__stderr__", new_callable=io.StringIO) as stderr,
+            operation("test.qmi") as request_id,
+        ):
+            bridge.read_bytes.return_value = b"bridge"
+            with open_wms(ssh, 15, "/dev/ttyUSB2", messaging=False, attempt=2):
+                pass
+        requests = self.entries("requests")
+        errors = self.entries("error")
+        phases = [e["fields"] for e in requests if e["action"] == "qmi.bridge"]
+        self.assertEqual([p["phase"] for p in phases], [
+            "start", "connected", "request_forwarded", "response_received", "proxy_read_failed",
+        ])
+        self.assertTrue(all(p["attempt"] == 2 for p in phases))
+        self.assertEqual(phases[1]["elapsed_ms"], 1.234)
+        self.assertEqual(phases[2]["bytes"], 28)
+        self.assertEqual([e["fields"] for e in errors if e["action"] == "qmi.bridge"], [phases[-1]])
+        self.assertTrue(all(e["request_id"] == request_id for e in requests + errors))
+        self.assertIn("proxy_read_failed", stderr.getvalue())
+        output = json.dumps(requests + errors) + stderr.getvalue()
+        for raw in ["private-text", "QMI1 ", proxy.sent[0]]:
+            self.assertNotIn(raw, output)
+
+    def test_noisy_stderr_is_bounded_and_preserves_a_silent_open_timeout(self):
+        ssh = Mock()
+        channel = ssh.get_transport().open_session.return_value
+        channel.recv.side_effect = TimeoutError()
+        channel.recv_stderr_ready.return_value = True
+        channel.recv_stderr.side_effect = lambda size: b"x" * size
+        with patch("modem.qmi._BRIDGE") as bridge, operation("test.qmi"):
+            bridge.read_bytes.return_value = b"bridge"
+            with self.assertRaises(ResponseTimeout):
+                with open_wms(ssh, 15, "/dev/ttyUSB2", messaging=False):
+                    self.fail("Silent open unexpectedly succeeded")
+        channel.recv_stderr.assert_called_once_with(2048)
+        phases = [e["fields"]["phase"] for e in self.entries("requests") if e["action"] == "qmi.bridge"]
+        self.assertEqual(phases, ["unobserved"])
 
     def test_webhook_http_failure_records_status_and_no_url_secrets_or_body(self):
         process = Mock(returncode=0)
