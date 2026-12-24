@@ -60,7 +60,7 @@ class QMITests(unittest.TestCase):
                 ssh.get_transport().open_session.assert_called_once_with(timeout=35)
                 channel.settimeout.assert_called_once_with(35)
                 channel.sendall.assert_called_once_with(b"bridge")
-                wms.assert_called_once_with(channel, 15)
+                wms.assert_called_once_with(channel, 15, attempt=1)
 
     def test_protocol_frames_allocation_registration_submission_and_release(self):
         channel = Proxy(OPEN + [

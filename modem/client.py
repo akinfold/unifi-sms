@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from io import StringIO
 
 from . import qmi_info
-from .audit import at_fields, at_rejection, digest, parameterized, trace
+from .audit import at_fields, at_rejection, digest, event, parameterized, trace
 from .balance import BalanceReplyTimeout, balance_pdu, parse_cusd, service_provider_name, ussd_code
 from .lte_statistics import TRAFFIC_COMMAND, parse_traffic_counters, parse_signal_quality
 from .outbound import OutboundError, OutboundSimChanged, OutboundUnknown, submit_pdu
@@ -191,19 +191,25 @@ class ModemClient:
         self._at_sms_storage = storage
 
     def _qmi(self):
-        """Keep one bridge per locked session and allocate services on demand."""
+        """Reuse the first working QMI bridge for the rest of the locked session."""
         if self._ssh is None or self._qmi_unavailable:
             raise ModemError("QMI is unavailable")
         if self._wms is None:
             try:
-                with trace("qmi.connect", protocol="qmi", timeout=self.timeout):
-                    self._wms = self._resources.enter_context(
-                        open_wms(self._ssh, self.timeout, self.device, messaging=False)
-                    )
-            except Exception:
-                self._qmi_unavailable = True
-                raise
+                self._wms = self._open_qmi(1)
+            except ResponseTimeout:
+                # Only CTL Open runs here. Never replay a service request on a new channel.
+                event("requests", "qmi.retry", protocol="qmi", attempt=2, reason="open_timeout")
+                self._wms = self._open_qmi(2)
+            finally:
+                self._qmi_unavailable = self._wms is None
         return self._wms
+
+    def _open_qmi(self, attempt):
+        with trace("qmi.connect", protocol="qmi", timeout=self.timeout, attempt=attempt):
+            return self._resources.enter_context(
+                open_wms(self._ssh, self.timeout, self.device, messaging=False, attempt=attempt)
+            )
 
     def _messaging(self):
         wms = self._qmi()

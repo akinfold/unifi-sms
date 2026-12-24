@@ -1,6 +1,7 @@
 FROM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS modem-bridge
 WORKDIR /build
-COPY modem/qmi_bridge/main.go .
+COPY modem/qmi_bridge/main.go modem/qmi_bridge/main_test.go ./
+RUN go test -timeout 30s main.go main_test.go
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags="-s -w" -o /qmi-bridge-mips main.go
 
 FROM python:3.14-slim@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a08bd253303ba42e8

@@ -13,6 +13,7 @@ RUNTIME = r"""import base64
 from email import policy
 from email.parser import BytesParser
 import io
+import json
 import os
 import re
 import socket
@@ -216,6 +217,7 @@ class FakeModem:
         self.connections = 0
         self.modem_sessions = 0
         self.qmi_attempts = 0
+        self.qmi_channels = []
         self.events = []
         self.scan_sessions = []
         self.at_reads = {"SM": 0, "ME": 0}
@@ -269,6 +271,7 @@ class FakeModem:
             elif "/tmp/unifi-sms-qmi." in command:
                 # Consume the helper without executing a MIPS binary on the test host.
                 self.qmi_attempts += 1
+                self.qmi_channels.append((id(channel.get_transport()), channel.get_id()))
                 self.events.append(("qmi", None))
                 length = int(re.search(r"head -c ([0-9]+)", command)[1])
                 channel.settimeout(15)
@@ -313,6 +316,15 @@ class FakeModem:
             flags, tx, message, length = struct.unpack_from(layout, raw)
             fields = raw[struct.calcsize(layout):]
             check(not flags and length == len(fields), "Invalid QMI request")
+            if (service, message) == (0, 0xFF00):
+                channel.sendall_stderr(b"QMI1 start 0 0\nQMI1 connected 100 0\n"
+                                       b"QMI1 request_received 200 28\nQMI1 request_forwarded 210 28\n")
+                if self.qmi_attempts == 1:
+                    # The proxy accepted the open request but never replied.
+                    channel.settimeout(30)
+                    check(channel.recv(1) == b"", "Retry reused the stalled QMI channel")
+                    return
+                channel.sendall_stderr(b"QMI1 response_received 500 19\n")
             value = self.qmi_value(service, message, fields, channel)
             result = bytes.fromhex("02040000000000")
             if value is not None:
@@ -372,7 +384,8 @@ class FakeModem:
         return None
 
     def serve_modem_channel(self, channel):
-        channel.settimeout(15)
+        # Keep the lock open while the first QMI channel waits for its 15-second timeout.
+        channel.settimeout(60 if self.qmi else 15)
         channel.sendall(b"__UNIFI_SMS_READY__\n")
         pending = b""
         storage = None
@@ -565,12 +578,13 @@ def main():
                 "recipients": "ops@example.invalid",
             },
         )
-        worker()
+        worker(timeout=60 if fake.qmi else 35)
         check(len(fake.scan_sessions) == 2
               and fake.scan_sessions[0] == fake.scan_sessions[1]
               and fake.scan_sessions[0][1] == 1,
               "Dual inbox import did not use one SSH connection and locked modem session")
-        check(fake.events[:3] == [("qmi", None), ("scan", "SM"), ("scan", "ME")],
+        opens = [("qmi", None)] * (2 if fake.qmi else 1)
+        check(fake.events[:len(opens) + 2] == opens + [("scan", "SM"), ("scan", "ME")],
               "Import did not try QMI first and scan SM then ME")
         check(fake.deleted == [("SM", 7), ("ME", 7)],
               "Import did not delete both storage-specific copies")
@@ -582,6 +596,18 @@ def main():
             "Both validated storage slots were not deleted exactly once",
         )
         if fake.qmi:
+            check(len({cid for _, cid in fake.qmi_channels[:2]}) == 2
+                  and {tid for tid, _ in fake.qmi_channels[:2]} == {fake.scan_sessions[0][0]},
+                  "QMI retry must use a new channel on the same SSH connection")
+            with (settings.DATA_DIR / "logs" / "requests.log").open() as log:
+                events = [json.loads(line) for line in log]
+            retries = [e for e in events if e["action"] == "qmi.retry"]
+            check(len(retries) == 1, "Expected exactly one QMI connection retry")
+            phases = [(e["fields"]["attempt"], e["fields"]["phase"]) for e in events
+                      if e["action"] == "qmi.bridge" and e["request_id"] == retries[0]["request_id"]]
+            check((1, "request_forwarded") in phases and (1, "response_received") not in phases
+                  and (2, "response_received") in phases, "Missing QMI bridge diagnostics")
+            print("PASS: QMI retried a silent proxy on a fresh channel under the same lock", flush=True)
             check(not fake.commands and all(reads >= 2 for reads in fake.qmi_reads.values()), "QMI import issued AT commands")
             baseline = LteSamplingState.objects.get(pk=1)
             check(baseline.counter_source.startswith("qmi:")
