@@ -9,9 +9,9 @@ Install the container with one script in DSM **Task Scheduler**, then finish set
 - Use DSM 7.2 or later on a model that offers **Container Manager** in Package Center. The image supports Linux AMD64 and ARM64; 32-bit ARM is not supported.
 - Sign in to DSM as an administrator. Find the NAS LAN IP under **Control Panel → Network → Network Interface** and keep it stable, for example with a DHCP reservation.
 - Have internet access from the NAS, the LTE Pro's IP address, and its device SSH credentials ready. Find the device address in UniFi Network; your UniFi web login may differ from its SSH account. The NAS must be able to reach the device, usually on TCP port 22.
-- Use this HTTP setup on a trusted private LAN. Create the application administrator before sharing access, and do not forward the app's host port from the internet. For remote access, use a VPN or [configure HTTPS](nas-maintenance.md#optional-https-access).
+- **Restrict the port before deployment.** The first visitor can create the administrator. Allow only your setup computer to reach the app and never forward the port from the internet. Use [HTTPS](nas-maintenance.md#optional-https-access) before entering credentials, or use HTTP temporarily on an isolated LAN you trust. HTTP exposes passwords, keys, and messages in transit.
 
-These steps are for a fresh installation. If UniFi SMS is already installed, follow [Upgrade the image](nas-maintenance.md#upgrade-the-image) to keep its data and configuration.
+These steps are for a fresh installation. Check for an existing `unifi-sms-app` container or `unifi-sms_sms-data` volume first. The task can reuse a retained volume and resume imports or pending deliveries immediately. If UniFi SMS is already installed, follow [Upgrade the image](nas-maintenance.md#upgrade-the-image) to keep its data and configuration.
 
 ## Step 1. Install Container Manager
 
@@ -82,11 +82,11 @@ Leave the task disabled after installation. Docker's restart policy starts the c
 
 ## Step 5. Open the app and finish setup
 
-Open **`http://NAS_IP:8098`** from a computer on the same LAN, using your NAS IP and chosen host port. For example, with `HOST_PORT="18098"`, open `http://10.20.30.10:18098`. Use HTTP for this initial setup; DSM's HTTPS port does not apply to the container.
+Open **`http://NAS_IP:8098`** from a computer on the same LAN, using your NAS IP and chosen host port. For example, with `HOST_PORT="18098"`, open `http://10.20.30.10:18098`. Use this HTTP address only on an isolated, trusted LAN. If you configured an [HTTPS proxy](nas-maintenance.md#optional-https-access), open its HTTPS address instead. DSM’s own HTTPS port does not protect the container.
 
 1. On **Create administrator**, choose an application username and a password of at least **8 characters**. Common or entirely numeric passwords are rejected. There is no default account or setup token.
 2. In the device wizard, enter the LTE Pro's IP address. **Search local network** is optional; Docker networking can limit discovery. Use the **device's** SSH username and password, or generate an SSH key and follow the instructions to add its public key to UniFi Network.
-3. Verify the SSH fingerprint through a trusted console or administrator, then check access. Starting imports saves SMS to the archive and deletes their device copies to free slots. Select **Trust device and start imports** when ready.
+3. Select **Check connection** and [verify the key type and fingerprint independently](nas-first-run.md#step-5-verify-and-approve-the-device). Select **Confirm fingerprint and check access** only if both match. Starting imports saves SMS to the archive and deletes their device copies to free slots. Select **Trust device and start imports** when ready.
 4. Send a test SMS to the SIM and wait for the next scan; imports run about once a minute. Open the message and look for **Saved in your archive. Device slot cleared.** If cleanup is pending, check the importer status and the next scan.
 
 Follow [First launch](nas-first-run.md) if you need help finding SSH credentials or verifying the fingerprint. The application account, NAS account, and device SSH account are separate.
@@ -163,7 +163,7 @@ After the container starts, open **`http://NAS_IP:18098`**. If the DSM firewall 
 
 Both methods store SMS, the administrator account, settings, and encryption keys in the Docker volume **`unifi-sms_sms-data`**, mounted at `/data`. Docker manages this volume; no File Station data folder or manual permission changes are needed. The Compose project folder alone is not a backup.
 
-Follow [Back up the complete data volume](nas-maintenance.md#back-up-the-complete-data-volume) before updates or migration. Keep the volume when recreating the container. Do not use **Clean**, delete the data volume, or run `docker compose down -v`. Run only one importer per LTE Pro.
+Use [final backup mode](nas-maintenance.md#back-up-the-complete-data-volume) before updates or migration. Keep the source stopped until you deliberately resume service. Keep the volume when recreating the container. Do not use **Clean**, delete the data volume, or run `docker compose down -v`. Run only one importer per LTE Pro.
 
 For updates, use the [instructions for your installation method](nas-maintenance.md#upgrade-the-image). For migration, follow [Restore or migrate to another NAS](nas-maintenance.md#restore-or-migrate-to-another-nas).
 

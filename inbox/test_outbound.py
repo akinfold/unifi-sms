@@ -12,9 +12,10 @@ from modem.tests.test_pdu import make_pdu, septets
 
 from .api_keys import make_api_key_hash
 from .models import (
-    DeviceSettings, IntegrationSettings, Message, OutboundMessage, OutboundProfile, OutboundSetup, Receipt,
+    AccessWindow, DeviceSettings, IntegrationSettings, Message, OutboundMessage, OutboundProfile, OutboundSetup, Receipt,
 )
 from .outbound import connection_id, tick
+from .rate_limits import window_key
 from .sync import sync_once
 from .test_helpers import seed_connection
 
@@ -69,10 +70,10 @@ class OutboundTests(TestCase):
     def install_profile(self):
         return OutboundProfile.objects.create(connection_id=connection_id(), sim=SIM, profile=QMI)
 
-    def rest(self, key="rest-request", **payload):
+    def rest(self, key="rest-request", bearer=REST_KEY, **payload):
         return self.client.post(
             "/api/v1/outbound/", payload or {"to": OTHER, "text": "REST message"},
-            content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {REST_KEY}", HTTP_IDEMPOTENCY_KEY=key,
+            content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {bearer}", HTTP_IDEMPOTENCY_KEY=key,
         )
 
     def mcp(self, method, params=None):
@@ -162,6 +163,112 @@ class OutboundTests(TestCase):
         self.assertEqual(self.tool("get_sms_send_status", id=job_ids[2])["structuredContent"]["status"], "accepted")
         self.assertTrue(self.tool("get_sms_send_status", id=job_ids[1])["isError"])
         self.assertFalse(OutboundMessage.objects.exclude(text="").exists())
+
+    def test_rotation_starts_a_separate_send_history(self):
+        self.install_profile()
+        IntegrationSettings.objects.update(rest_send_enabled=True)
+        original = self.rest()
+        self.assertEqual(original.status_code, 202)
+        original_id = original.json()["id"]
+        self.run_tick()
+        self.assertEqual(self.rest().json()["status"], "accepted")
+        self.assertEqual(self.rest().json()["id"], original_id)
+        self.assertEqual(self.rest(text="Changed", to=OTHER).status_code, 409)
+
+        replacement = "synthetic-replacement-bearer-for-outbound-testing"
+        IntegrationSettings.objects.update(rest_key_hash=make_api_key_hash(replacement))
+        self.assertEqual(self.rest().status_code, 401)
+        status = self.client.get(original["Location"], HTTP_AUTHORIZATION=f"Bearer {replacement}")
+        self.assertEqual(status.status_code, 404)
+        repeated = self.rest(bearer=replacement)
+        self.assertEqual(repeated.status_code, 202)
+        self.assertNotEqual(repeated.json()["id"], original_id)
+        self.assertEqual(self.rest(bearer=replacement).json()["id"], repeated.json()["id"])
+        self.run_tick()
+        self.assertEqual(self.modem.send_sms.call_count, 2)
+
+    def test_identical_request_keys_in_rest_and_mcp_create_separate_sends(self):
+        self.install_profile()
+        IntegrationSettings.objects.update(rest_send_enabled=True, mcp_send_enabled=True)
+        rest = self.rest(key="shared-operation", to=OTHER, text="Example")
+        mcp = self.tool("send_sms", to=OTHER, text="Example", idempotency_key="shared-operation")
+        self.assertEqual(rest.status_code, 202)
+        self.assertFalse(mcp["isError"])
+        rest_id, mcp_id = rest.json()["id"], mcp["structuredContent"]["id"]
+        self.assertNotEqual(rest_id, mcp_id)
+        self.assertEqual(self.rest(key="shared-operation", to=OTHER, text="Example").json()["id"], rest_id)
+        retry = self.tool("send_sms", to=OTHER, text="Example", idempotency_key="shared-operation")
+        self.assertEqual(retry["structuredContent"]["id"], mcp_id)
+        missing = self.tool("get_sms_send_status", id=rest_id)
+        self.assertTrue(missing["isError"])
+        self.assertEqual(missing["structuredContent"]["status"], 404)
+        rest_status = self.client.get(f"/api/v1/outbound/{mcp_id}/", HTTP_AUTHORIZATION=f"Bearer {REST_KEY}")
+        self.assertEqual(rest_status.status_code, 404)
+        self.run_tick()
+        self.run_tick()
+        self.assertEqual(self.modem.send_sms.call_count, 2)
+
+    def test_send_rate_limit_is_shared_and_existing_requests_can_be_retried(self):
+        self.install_profile()
+        IntegrationSettings.objects.update(rest_send_enabled=True, mcp_send_enabled=True)
+        for index in range(8):
+            self.assertEqual(self.rest(key=f"rate-{index}").status_code, 202)
+        self.assertEqual(self.action("send", **self.send_args).status_code, 202)
+        mcp = self.tool("send_sms", to=OTHER, text="Example", idempotency_key="mcp-rate")
+        self.assertFalse(mcp["isError"])
+        self.assertEqual(OutboundMessage.objects.count(), 10)
+
+        denied = self.rest(key="retry-after-rate-limit")
+        self.assertEqual(denied.status_code, 429)
+        self.assertNotIn("Retry-After", denied)
+        mcp_denied = self.client.post("/mcp/", {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "send_sms", "arguments": {
+                "to": OTHER, "text": "Example", "idempotency_key": "mcp-over-limit",
+            }},
+        }, content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {MCP_KEY}")
+        self.assertEqual(mcp_denied.status_code, 200)
+        self.assertTrue(mcp_denied.json()["result"]["isError"])
+        self.assertEqual(mcp_denied.json()["result"]["structuredContent"]["status"], 429)
+        self.assertEqual(self.rest(key="rate-0").status_code, 202)
+        retry = self.tool("send_sms", to=OTHER, text="Example", idempotency_key="mcp-rate")
+        self.assertEqual(retry["structuredContent"]["id"], mcp["structuredContent"]["id"])
+        self.assertEqual(OutboundMessage.objects.count(), 10)
+
+        AccessWindow.objects.filter(key=window_key("outbound-sms")).update(
+            started_at=timezone.now() - timedelta(seconds=61),
+        )
+        accepted = self.rest(key="retry-after-rate-limit")
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(self.rest(key="retry-after-rate-limit").json()["id"], accepted.json()["id"])
+        self.assertEqual(OutboundMessage.objects.count(), 11)
+        self.modem.send_sms.assert_not_called()
+
+    def test_full_queue_blocks_new_requests_but_preserves_idempotent_retries(self):
+        self.install_profile()
+        IntegrationSettings.objects.update(rest_send_enabled=True)
+        first_id = None
+        for index in range(20):
+            if index == 10:
+                AccessWindow.objects.filter(key=window_key("outbound-sms")).update(
+                    started_at=timezone.now() - timedelta(seconds=61),
+                )
+            response = self.rest(key=f"queue-{index}")
+            self.assertEqual(response.status_code, 202)
+            if first_id is None:
+                first_id = response.json()["id"]
+        AccessWindow.objects.filter(key=window_key("outbound-sms")).update(
+            started_at=timezone.now() - timedelta(seconds=61),
+        )
+        self.assertEqual(self.rest(key="retry-after-full-queue").status_code, 429)
+        self.assertEqual(self.rest(key="queue-0").json()["id"], first_id)
+        self.assertEqual(OutboundMessage.objects.filter(status="queued").count(), 20)
+        self.run_tick()
+        accepted = self.rest(key="retry-after-full-queue")
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(self.rest(key="retry-after-full-queue").json()["id"], accepted.json()["id"])
+        self.assertEqual(OutboundMessage.objects.filter(status="queued").count(), 20)
+        self.assertEqual(self.modem.send_sms.call_count, 1)
 
     def test_revoke_and_retrust_block_queued_sends(self):
         self.install_profile()

@@ -7,7 +7,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ld
 FROM python:3.14-slim@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a08bd253303ba42e8
 
 LABEL org.opencontainers.image.source="https://github.com/akinfold/unifi-sms" \
-      org.opencontainers.image.description="SMS archive for UniFi LTE Pro" \
+      org.opencontainers.image.description="Read, archive, and send SMS with a UniFi LTE Pro on a NAS or Docker host." \
       org.opencontainers.image.licenses="MIT"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data
 WORKDIR /app
