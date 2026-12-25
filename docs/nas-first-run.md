@@ -6,9 +6,11 @@ The browser connects to the NAS; the application connects from the NAS to the LT
 
 ## Step 1. Create the application administrator
 
-Open the address from your installation guide: **`http://NAS_IP:8098` for both Synology and UGREEN**. Use your actual NAS IP and the host port you configured if you changed it. On **Create administrator**, choose a username and a password of at least **8 characters**. Avoid common or entirely numeric passwords. Save the credentials in your password manager.
+Restrict access to your setup computer. **The first visitor can create the administrator.** There is no default account or setup token. The device SSH connection protects traffic from the NAS to the LTE Pro only. HTTP between the browser and NAS exposes passwords, keys, and messages in transit.
 
-There is no default account or setup token. Create the account promptly on a trusted LAN: the initial wizard is available until the first administrator is created. Your UniFi SMS account is separate from your NAS account and the device's SSH account.
+Use [HTTPS](nas-maintenance.md#optional-https-access), or use **`http://NAS_IP:8098`** temporarily on a trusted, isolated LAN. Substitute your NAS IP and configured host port. If you use a loopback-only binding and have SSH access to the host, you can also use an [SSH tunnel](install-docker.md#access-from-another-computer).
+
+On **Create administrator**, choose a username and a password of at least **8 characters**. Avoid common or entirely numeric passwords. Save the credentials in your password manager. This account is separate from the NAS and device SSH accounts.
 
 After account creation, the device connection wizard opens if no device is configured. You can return to it through **Settings → Device**.
 
@@ -52,9 +54,7 @@ Select **Continue** once the credentials or key are ready.
 
 ## Step 5. Verify and approve the device
 
-Select **Check connection** to open **Verify the SSH fingerprint** without sending credentials. Verify the fingerprint using the trusted connection described below, then select **Confirm fingerprint and check access**. The application authenticates only with the confirmed host key.
-
-On **Confirm this device**, review the IP address, model, device name, SSH key type and fingerprint, and phone number if the SIM reports one.
+Select **Check connection**. On **Verify the SSH fingerprint**, note the key type and fingerprint. The application has not sent your credentials to the device yet.
 
 Use an independent trusted connection to compare the fingerprint. If your LTE Pro and UniFi Network version offer a Debug Console:
 
@@ -71,7 +71,9 @@ done
 
 Compare the `SHA256:...` value for the key type displayed in UniFi SMS. Debug Console availability, host-key locations, and `ssh-keygen -E sha256` support depend on the device and software version. If **Debug** is absent, the command fails, or it prints no matching key, ask your device administrator to obtain that fingerprint through a trusted console. Do not run it on the NAS or controller: those have different host keys.
 
-If you already have independently verified SSH access from a trusted workstation, run the same command in that LTE Pro SSH session instead. Accepting an unknown key in a new SSH session does not verify the wizard's fingerprint. Continue only when the expected fingerprint matches.
+If you already have independently verified SSH access from a trusted workstation, run the same command in that LTE Pro SSH session instead. Accepting an unknown key in a new SSH session does not verify the wizard's fingerprint. Stop if the key type or fingerprint differs or you cannot verify it.
+
+**Only after both match**, select **Confirm fingerprint and check access**. The application authenticates with the confirmed host key. On **Confirm this device**, review the IP address, model, device name, SSH key type and fingerprint, and phone number if the SIM reports one.
 
 Selecting **Trust device and start imports** starts automatic imports from the SIM and modem memory. The worker saves each received segment to the NAS archive and checks the original again before clearing its slot. This frees space on the device, so the NAS archive and its backups become the retained copy. Keep any other importer for this device stopped. Select the button once you have verified the identity and accepted this behavior.
 
@@ -84,6 +86,8 @@ Open the inbox. Imports run about once a minute. Send a test SMS to the device's
 The archived message remains available after its device slot is cleared. Deleting it from the inbox removes the archive copy; keep backups if you need long-term retention.
 
 The inbox also displays the configured device address and model. A missing phone number is normal for SIM cards that do not store their own number. Select **Update from device** to refresh device information; this does not write a new number to the SIM.
+
+For a known model, your browser may request a device catalog and image from `static.ui.com`. If either is unavailable, the inbox can show a generic icon. Check the importer status and the latest scan to confirm SSH access.
 
 If moving from another installation, leave its importer stopped. Only one instance should manage this device and archive at a time.
 
@@ -101,18 +105,21 @@ Open **Settings → Email forwarding** and enter your provider's values:
 
 Select **Send test email** and check the inbox and spam folder. The button uses the current form values without saving them and works while forwarding is disabled. A successful result means SMTP acceptance, not guaranteed inbox delivery.
 
-Enable **Enable email forwarding**, then select **Save settings**. Send a **new SMS after saving** to verify forwarding. Existing archive messages and records created through REST or MCP are not forwarded. A blank password keeps the saved password; use **Replace password** to change it.
+Select **Enable email forwarding**, then **Save settings**. Send an ordinary new SMS to the SIM from another phone. Check the recipient inbox and the **Email sent** status. A blank password keeps the saved password. Use **Replace password** to change it.
+
+Email and webhooks queue incoming messages when they become complete with that channel enabled. Existing complete messages, archive records created through REST or MCP, recognized balance replies, and sending wizard test messages do not trigger forwarding.
 
 You can also choose any of these independent options, disabled by default:
 
 - [Use the REST API](integrations.md#use-the-rest-api) to search, read, create, update, or delete archive records from scripts.
 - [Connect an MCP client](integrations.md#connect-an-mcp-client) to work with the archive through supported tools.
-- [Forward new SMS to a webhook](integrations.md#forward-new-sms-to-a-webhook) to send JSON to your automation. Enable and save it first, then send a new SMS; old archive records and API-created records do not test forwarding.
+- [Forward new SMS to a webhook](integrations.md#forward-new-sms-to-a-webhook) to send JSON to your automation. Save the enabled webhook, then send another ordinary SMS from a different phone. Check the receiver and **Webhook sent** status.
+- [Set up cellular SMS sending](integrations.md#send-a-cellular-sms) in the browser. The carrier may charge for the setup test and each send. REST and MCP each need explicit sending permission.
 
 Creating a record through REST or MCP adds it to the archive; it does not send a cellular SMS.
 
 ## Step 8. Protect the archive
 
-Make a [complete backup](nas-maintenance.md#back-up-the-complete-data-volume). Keep the database and persistent secret key together: saved device credentials cannot be recovered from the database alone if that key is lost.
+Make a [complete backup](nas-maintenance.md#back-up-the-complete-data-volume). Preserve the persistent secret key with the database. If you override `DJANGO_SECRET_KEY`, keep the same value in your secret store. You need the original key to decrypt saved credentials.
 
 For upgrades, HTTPS, password recovery, or a move to another NAS, continue with [NAS maintenance](nas-maintenance.md).

@@ -14,7 +14,7 @@ Docker bridge networking does not expose the host LAN directly. Automatic search
 
 Only an explicitly trusted configuration is used for import. The application writes the approved host key to `/data/known_hosts` with owner-only permissions and checks it on later connections. A changed or missing key stops connections.
 
-Device passwords and private keys are encrypted in SQLite using the persistent application secret. They are not shown again in the form. Preserve `/data/secret-key` with the database when restoring. The backup includes the decryption key and must remain private. SMTP passwords are stored in the private SQLite volume; do not assume the entire database is encrypted.
+The app encrypts device passwords, private keys, SMTP passwords, and webhook secrets before saving them in SQLite. It leaves SMS text readable in the database. By default, `/data/secret-key` holds the application secret. Protect and encrypt the entire backup separately. Older backups can contain plaintext SMTP passwords. If you supply `DJANGO_SECRET_KEY` externally, restore that same value before startup. A volume backup alone may omit it. See [backup and recovery](nas-maintenance.md#back-up-the-complete-data-volume).
 
 A connection check expires after ten minutes. Changing credentials requires another check. The active connection stays in use until a replacement is checked and trusted. Canceling the wizard discards its draft; drafts expire after 24 hours.
 
@@ -108,7 +108,7 @@ Configure forwarding under **Settings → Email forwarding**. **Replace password
 
 **Send test email** uses the current form without saving it and works while forwarding is disabled. A blank password uses the saved password. The test sends a separate message to every configured recipient. A successful test means the server accepted it; check the recipient inbox and spam folder for delivery.
 
-Only messages completed while forwarding is enabled enter the persistent queue. Existing complete messages are not sent retroactively. Multipart SMS wait until all parts arrive. Each email includes the SMS sender, received timestamp with its UTC offset, and full text. Recipients receive separate copies.
+Only messages completed while forwarding is enabled enter the persistent queue. Recognized replies to balance checks and recognized test messages from the sending wizard stay in the archive without entering the email or webhook queue. To test delivery, send a new, ordinary SMS from another phone after enabling forwarding. Existing complete messages are not sent retroactively. Multipart SMS wait until all parts arrive. Each email includes the SMS sender, received timestamp with its UTC offset, and full text. Recipients receive separate copies.
 
 When forwarding is configured and enabled, the inbox and message reader show **Email pending**, **Email error**, or **Email sent**. Sent messages include the sending time. **Email not queued** means the SMS has no forwarding job, for example because it was imported before forwarding was enabled. Statuses are hidden while forwarding is disabled or its settings are incomplete.
 

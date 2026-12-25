@@ -1,14 +1,17 @@
 import json
+import re
 from datetime import datetime, timezone as datetime_timezone
+from pathlib import Path
 
 from django.contrib.auth.hashers import make_password
 from django.test import Client, TestCase, override_settings
 from django.urls import path
 
-from . import api_views
+from . import api_views, mcp_views
 from .models import ForwardDelivery, IntegrationSettings, Message, Receipt
 
 urlpatterns = [
+    path("mcp/", mcp_views.endpoint),
     path("api/v1/messages/", api_views.messages),
     path("api/v1/messages/<int:pk>/", api_views.message),
 ]
@@ -114,6 +117,62 @@ class SmsRestApiTests(TestCase):
         changed = self.client.patch(path, json.dumps({"sender": "replacement"}), content_type="application/json", **self.headers)
         self.assertEqual(changed.status_code, 409)
         self.assertEqual(self.client.patch(path, json.dumps({"read": True}), content_type="application/json", **self.headers).status_code, 200)
+
+    def test_documented_archive_records_match_rest_responses(self):
+        guide = (Path(__file__).resolve().parents[1] / "docs/integrations.md").read_text()
+        section = guide.split("### Archive record fields\n", 1)[1].split("\n### ", 1)[0]
+        examples = re.findall(r"```json\n(.*?)\n```", section, re.DOTALL)
+        self.assertEqual(len(examples), 2)
+        for index, (source, text, parts) in enumerate((
+            ("api", "Example message", 1),
+            ("example-storage-id", "Example [Missing part 2]", 2),
+        )):
+            with self.subTest(source=source):
+                received = datetime(2026, 1, 1, 12, index, tzinfo=datetime_timezone.utc)
+                message = Message.objects.create(
+                    pk=42 + index, source=source, sender="Example sender", text=text,
+                    received_at=received, saved_parts=1, total_parts=parts,
+                )
+                Message.objects.filter(pk=message.pk).update(imported_at=received.replace(second=5))
+                response = self.client.get(f"/api/v1/messages/{message.pk}/", **self.headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), json.loads(examples[index]))
+
+    def test_rest_and_mcp_expose_partial_and_complete_records_without_marking_read(self):
+        message = Message.objects.create(
+            source="synthetic-storage", sender="Example sender", text="Example [Missing part 2]",
+            received_at=datetime(2026, 10, 24, tzinfo=datetime_timezone.utc), total_parts=2, saved_parts=1,
+        )
+        Receipt.objects.create(
+            fingerprint="c" * 64, source=message.source, message=message, pdu="0011", slot=1,
+            cleared_at=datetime(2026, 10, 24, tzinfo=datetime_timezone.utc),
+        )
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                if complete:
+                    Message.objects.filter(pk=message.pk).update(text="Example message", saved_parts=2)
+                rest = self.client.get(f"/api/v1/messages/{message.pk}/", **self.headers)
+                listing = self.client.get("/api/v1/messages/", **self.headers)
+                self.assertEqual(rest.status_code, 200)
+                self.assertEqual(listing.json()["messages"], [rest.json()])
+                for name, arguments in (("get_sms", {"id": message.pk}), ("list_sms", {})):
+                    mcp = self.client.post("/mcp/", {
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }, content_type="application/json", HTTP_AUTHORIZATION="Bearer different-mcp-key")
+                    self.assertEqual(mcp.status_code, 200)
+                    result = mcp.json()["result"]
+                    self.assertFalse(result["isError"])
+                    record = result["structuredContent"] if name == "get_sms" else result["structuredContent"]["messages"][0]
+                    self.assertEqual(record, rest.json())
+                payload = rest.json()
+                self.assertEqual(payload["saved_parts"], 2 if complete else 1)
+                self.assertEqual(payload["total_parts"], 2)
+                self.assertEqual(payload["text"], "Example message" if complete else "Example [Missing part 2]")
+                self.assertFalse(payload["pending_cleanup"])
+                self.assertFalse(payload["read"])
+                message.refresh_from_db()
+                self.assertIsNone(message.read_at)
 
     def test_response_does_not_expose_receipt_or_device_secrets(self):
         message = Message.objects.create(source="modem", sender="+15550000000", text="Body", received_at=datetime(2026, 10, 24, tzinfo=datetime_timezone.utc))

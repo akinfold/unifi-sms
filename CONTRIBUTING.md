@@ -6,7 +6,7 @@ Read the [development guide](docs/development.md) for source builds, local setup
 
 Use synthetic SMS, credentials, hostnames, addresses, and device identities. Never include real messages, phone numbers, network inventories, screenshots of personal deployments, or account details in commits or issues. Do not commit runtime files, database backups, private keys, or local Compose overrides.
 
-Run the Python suite, migration check, JavaScript tests, and lint before submitting code. Add regression coverage when changing import, deletion, device trust, or delivery behavior. Tests must not require a real device, a mail account, or deployment credentials.
+Run the Python suite, migration check, JavaScript tests, and lint before submitting code. Run `.venv/bin/python scripts/check_docs.py` after editing documentation. When navigation or delivery statuses change, verify the README screenshot with synthetic data. Add regression coverage when changing import, deletion, device trust, or delivery behavior. Tests must not require a real device, a mail account, or deployment credentials.
 
 ## Import and trust guarantees
 
@@ -14,6 +14,6 @@ Preserve the save-before-delete sequence and the per-slot PDU comparison. Failed
 
 ## Reporting problems
 
-For ordinary bugs, include the application version, CPU architecture, installation method, reproduction steps, and sanitized error output. Remove message contents and personal identifiers before attaching logs. Follow [SECURITY.md](SECURITY.md) for vulnerabilities.
+For ordinary bugs, include the app version, platform and CPU architecture, installation method, steps to reproduce, and expected and actual results. Use synthetic data. Keep log archives, container logs, backups, and screenshots of real installations private. Follow [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 Contributions are distributed under the project's [MIT license](LICENSE).

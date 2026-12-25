@@ -4,7 +4,9 @@ Run UniFi SMS on a UGREEN NAS with the Docker app. Use a model that offers Docke
 
 Before you start, have a UGOS Pro administrator account, a stable NAS LAN IP, internet access from the NAS, the LTE Pro's IP address, and its device SSH credentials from the UniFi Network application that manages it. Your UniFi web login may differ from the device's SSH account. Confirm the NAS can reach the LTE Pro over SSH (usually TCP 22). UniFi SMS and NAS accounts are separate.
 
-The initial setup uses HTTP. Use it only on a trusted private LAN, create the administrator before sharing access, and do not forward the app port from the internet. For remote access, use a VPN or [optional HTTPS access](nas-maintenance.md#optional-https-access).
+**Restrict the port before deployment.** The first visitor can create the administrator. Allow only your setup computer to reach the app and never forward the port from the internet. Use [HTTPS](nas-maintenance.md#optional-https-access) before entering credentials, or use HTTP temporarily on an isolated LAN you trust. HTTP exposes passwords, keys, and messages in transit.
+
+Use these steps for a fresh installation. An existing `unifi-sms` project, `unifi-sms-app` container, or `unifi-sms_sms-data` volume may already hold your archive. In that case, follow [maintenance and recovery](nas-maintenance.md) first. Reusing an old volume can resume imports and pending deliveries immediately.
 
 ## 1. Install Docker
 
@@ -52,13 +54,13 @@ If port **8098** is busy, change only the middle number under `ports`, for examp
 
 ## 3. Deploy and open the app
 
-Select **Deploy** and wait for the image download and container startup. Open `http://NAS_IP:8098` from a computer on the same LAN, substituting your NAS IP and chosen host port.
+Select **Deploy** and wait for the image download and container startup. Open the HTTPS address of your reverse proxy. For temporary setup on a trusted, isolated LAN, open `http://NAS_IP:8098` using your NAS IP and chosen host port.
 
 ## 4. Create the administrator and connect the device
 
 1. Choose an application username and a password of at least **8 characters**. Common or entirely numeric passwords are rejected. There is no default account or setup token.
 2. Enter the LTE Pro's IP address in the device wizard. **Search local network** is optional; Docker networking can limit discovery. Enter the device's SSH credentials, or generate a key and add its public key to UniFi Network.
-3. Verify the host fingerprint through a trusted console or administrator and check access. Starting imports saves SMS to the archive and deletes their device copies to free slots. Select **Trust device and start imports** when ready.
+3. Select **Check connection** and [verify the key type and fingerprint independently](nas-first-run.md#step-5-verify-and-approve-the-device). Select **Confirm fingerprint and check access** only if both match. Starting imports saves SMS to the archive and deletes their device copies to free slots. Select **Trust device and start imports** when ready.
 4. Send a test SMS to the SIM and wait for the next scan; imports run about once a minute. Open the message and look for **Saved in your archive. Device slot cleared.** If cleanup is pending, check the importer status and the next scan.
 
 See [First launch](nas-first-run.md) for SSH credentials, fingerprint verification, and the setup screens.

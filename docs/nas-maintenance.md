@@ -26,19 +26,28 @@ sudo docker inspect unifi-sms-app --format '{{.State.Status}} / {{.State.Health.
 sudo docker logs --tail 100 unifi-sms-app
 ```
 
-HTTP health covers the web process and SQLite connectivity. Check the application's inbox for modem errors, pending cleanup, and the last successful scan. Review logs before sharing them; they can contain device identifiers or message metadata.
+HTTP health covers the web process and SQLite connectivity. Check the application's inbox for modem errors, pending cleanup, and the last successful scan.
+
+For public support requests, include the app version, platform, installation method, steps to reproduce, and expected and actual results. Use synthetic data. Keep log archives, container logs, backups, and screenshots of real installations private. Follow [SECURITY.md](../SECURITY.md) to report a vulnerability.
 
 ## Back up the complete data volume
 
-Back up all of `/data`, including `sms.sqlite3`, any SQLite companion files, `secret-key`, and `known_hosts`. The secret key is needed to decrypt saved device credentials, SMTP passwords, and webhook secrets. The backup also contains SMS and administrator data. A complete-volume backup includes both encrypted credentials and their decryption secret; older backups can contain plaintext SMTP passwords. Restrict access, encrypt backups separately, and keep an off-NAS copy.
+Back up all of `/data`, including `sms.sqlite3`, any SQLite companion files, `secret-key`, and `known_hosts`. The secret key is needed to decrypt saved device credentials, SMTP passwords, and webhook secrets. If your installation overrides `DJANGO_SECRET_KEY`, preserve that exact value through your existing secret store as well. The file in `/data` does not replace an environment override. Do not print the value in task output or paste it into support requests. The backup also contains SMS and administrator data. By default, the backup contains encrypted credentials alongside their decryption key. Older backups can contain plaintext SMTP passwords. Restrict access, encrypt backups separately, and keep an off-NAS copy.
 
 ### Synology: back up from DSM without NAS SSH
 
-This procedure works for both Task Scheduler and Compose installations. It briefly stops the application to capture a consistent SQLite database, then restarts it. Run one backup at a time, and do not upgrade, restore, or change the container while it runs.
+This procedure works for both Task Scheduler and Compose installations. Run one backup at a time, and do not upgrade, restore, or change the container while it runs. Choose a backup mode before running the task.
 
-1. In **File Station**, create a private backup folder on a shared folder that only your NAS administrators can access. Open the folder's **Properties** and copy its full filesystem location, such as `/volume1/private-backups/unifi-sms`. Use that absolute path, not a browser URL or a Windows network path. Restrict shared-folder permissions first; the script makes the archive readable only by its owner, but does not change the shared folder's access rules.
+| `MODE` | Use | State after the stop attempt, including errors and normal termination signals |
+| --- | --- | --- |
+| `regular` | Routine backup | Attempts to restart the original container. Requires it to be running initially. |
+| `final` | Last backup before migration or an upgrade with a matching rollback point | Never starts the original container automatically. Accepts an already stopped container. Verify that it is stopped after an error. |
+
+A final backup closes the gap between the snapshot and the last import. Because imports clear device slots, keep the source stopped while the destination is active. If you previously used a backup that restarted the source before migration, compare the last messages on both hosts before deleting anything.
+
+1. In **File Station**, create a private backup folder on a shared folder that only NAS administrators can access. Copy its absolute filesystem location, such as `/volume1/private-backups/unifi-sms`, from **Properties**. Restrict shared-folder permissions first. File modes alone do not set the share's access rules.
 2. Open **Control Panel → Task Scheduler → Create → Scheduled Task → User-defined script**. Name it `Back up UniFi SMS`, choose **User: root**, and clear **Enabled**. On **Schedule**, select a one-time run with no repeat where offered.
-3. On **Task Settings**, paste the entire script below into **Run command**. Change only `BACKUP_DIR` to the folder location you copied. Leave the task disabled and run it manually for this backup.
+3. Paste the entire script below into **Task Settings → Run command**. Set `BACKUP_DIR` and `MODE`. Leave the task disabled and run it manually.
 
 ```sh
 set -eu
@@ -47,16 +56,23 @@ export PATH
 umask 077
 
 BACKUP_DIR="/volume1/private-backups/unifi-sms"
+MODE="regular"
 
+case "$MODE" in
+  regular|final) ;;
+  *) echo "MODE must be regular or final." >&2; exit 1 ;;
+esac
 case "$BACKUP_DIR" in
   /*) ;;
   *) echo "BACKUP_DIR must be an absolute NAS filesystem path." >&2; exit 1 ;;
 esac
-test -d "$BACKUP_DIR" && test -w "$BACKUP_DIR"
+test -d "$BACKUP_DIR"
+test -w "$BACKUP_DIR"
 command -v docker >/dev/null
 docker info >/dev/null
-if [ "$(docker inspect unifi-sms-app --format '{{.State.Running}}')" != "true" ]; then
-  echo "Start unifi-sms-app before running this backup." >&2
+running=$(docker inspect unifi-sms-app --format '{{.State.Running}}')
+if [ "$MODE" = regular ] && [ "$running" != true ]; then
+  echo "Regular backup requires a running unifi-sms-app. Use final to keep it stopped." >&2
   exit 1
 fi
 data_volume=$(docker inspect unifi-sms-app --format '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}')
@@ -65,27 +81,33 @@ if [ -z "$data_volume" ]; then
   exit 1
 fi
 docker volume inspect "$data_volume" >/dev/null
-printf 'Data volume: %s\n' "$data_volume"
 image_id=$(docker inspect unifi-sms-app --format '{{.Image}}')
 docker image inspect "$image_id" >/dev/null
+printf 'Mode: %s\nData volume: %s\nInstalled image ID: %s\n' "$MODE" "$data_volume" "$image_id"
 
 backup_file="$BACKUP_DIR/unifi-sms-data-$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
 (set -C; : > "$backup_file")
 restart_needed=0
+stop_attempted=0
 backup_valid=0
 cleanup() {
   result=$?
   trap - 0
   trap '' HUP INT TERM
-  if [ "$restart_needed" -eq 1 ]; then
+  if [ "$MODE" = regular ] && [ "$restart_needed" -eq 1 ]; then
     if ! docker start unifi-sms-app >/dev/null; then
-      echo "Restart failed. Start unifi-sms-app in Container Manager." >&2
+      echo "Restart failed. Check and start unifi-sms-app in Container Manager." >&2
       result=1
     fi
   fi
   if [ "$backup_valid" -ne 1 ]; then
     rm -f "$backup_file"
-    echo "Backup failed; the incomplete archive was removed." >&2
+    echo "Backup failed; the incomplete archive was removed. Do not start a destination from it." >&2
+  fi
+  if [ "$MODE" = final ] && [ "$stop_attempted" -eq 1 ]; then
+    echo "Final mode did not restart the source. Verify that unifi-sms-app is stopped."
+    echo "To cancel: stop any destination first, verify the original /data mount, then run:"
+    echo "docker start unifi-sms-app"
   fi
   exit "$result"
 }
@@ -93,27 +115,36 @@ trap cleanup 0
 trap 'exit 1' HUP INT TERM
 chmod 600 "$backup_file"
 
-restart_needed=1
+# Keep image identity beside the archive; this file contains no environment values.
+(set -C; : > "$backup_file.metadata.txt")
+{
+  printf 'Mode: %s\nData volume: %s\nImage ID: %s\n' "$MODE" "$data_volume" "$image_id"
+  docker inspect unifi-sms-app --format 'Configured image: {{.Config.Image}}'
+  docker image inspect "$image_id" --format 'Registry digests: {{json .RepoDigests}}'
+  docker image inspect "$image_id" --format 'Platform: {{.Os}}/{{.Architecture}}'
+} > "$backup_file.metadata.txt"
+
+if [ "$MODE" = regular ]; then restart_needed=1; fi
+stop_attempted=1
 docker stop -t 45 unifi-sms-app >/dev/null
-docker run --rm --pull=never --name "unifi-sms-backup-$$" --user 0:0 \
+test "$(docker inspect unifi-sms-app --format '{{.State.Running}}')" = false
+docker run --rm --pull=never --network none --name "unifi-sms-backup-$$" --user 0:0 \
   --entrypoint tar \
   --mount "type=volume,source=$data_volume,target=/data,readonly" \
   "$image_id" -czf - -C /data . > "$backup_file"
-docker start unifi-sms-app >/dev/null
-restart_needed=0
-docker run --rm -i --pull=never --name "unifi-sms-backup-verify-$$" --user 0:0 \
+docker run --rm -i --pull=never --network none --name "unifi-sms-backup-verify-$$" --user 0:0 \
   --entrypoint tar "$image_id" -tzf - < "$backup_file" >/dev/null
 backup_valid=1
-printf 'Backup created and archive validated: %s\n' "$backup_file"
+printf 'Backup created and archive validated: %s\nImage record: %s.metadata.txt\n' "$backup_file" "$backup_file"
 exit 0
 ```
 
-The script uses the app's **already installed image ID** for both archive creation and validation. It does not download an image, including while the service is stopped. It resolves the current `/data` named volume rather than assuming the default name. A bind mount is not supported by this script; it stops before stopping the app if no named volume is found.
+The script creates and checks the archive using the installed image ID. It needs no download. It finds the actual `/data` named volume. Bind mounts are not supported. The output and metadata record the actual volume, image ID, registry digests when available, and platform. Metadata alone does not preserve the image. [Keep a usable previous image](#keep-the-matching-image-available) before deleting the old container or cleaning images.
 
-4. Save the task, accept DSM's root-task warning, then select the task and **Run**. Check the task result/output for **Backup created and archive validated**. The root-owned archive has permissions `600` and its name includes the timestamp and task process ID. Use an authorized DSM administrator to download it from the private folder. If File Station denies access, use the archive's **Properties → Permission** to grant read access only to the administrator who will save the off-NAS copy. Keep other users denied; do not make the folder public.
-5. In **Container Manager → Container**, confirm `unifi-sms-app` is running and becomes healthy. Open the app and check the existing archive and importer. Also save your customized Compose YAML or installation-task script with the backup and keep a protected off-NAS copy of both.
+4. Save the task, accept DSM's root-task warning, and select **Run**. Check for **Backup created and archive validated** and a successful task result. The root-owned archive and metadata have mode `600`. If File Station denies downloading them, grant read access only to the administrator saving the off-NAS copy. Keep other users denied.
+5. For `regular`, confirm the container is running and becomes healthy, then check the archive and importer. For `final`, confirm the source remains stopped and keep it stopped through migration or rollback preparation. Save the customized Compose YAML or installation task, its secret-store references, the metadata, and the archive together in protected off-NAS storage.
 
-The cleanup handler attempts to restart the application after an error or a normal termination signal and removes an unvalidated archive. It cannot recover from a NAS power loss or a forced kill. If the task is interrupted or reports a restart failure, check the container and start it in Container Manager before leaving maintenance. Archive validation checks that the compressed tar can be read; a [restore into a new volume](#restore-or-migrate-to-another-nas) is the fuller recovery check.
+The cleanup handler removes an invalid archive and attempts the mode-specific recovery. It cannot handle power loss or a forced kill. After an interruption, inspect the container and task result. For `regular`, restore service if necessary. For `final`, **do not start the source** or a destination based on an unvalidated archive. To abandon migration, first stop the destination, confirm the source still mounts its original volume, then start the source. Listing the archive checks that the compressed tar is readable. Use an [isolated rehearsal](#rehearse-a-restore-without-the-worker) to check database integrity and inspect the restored application.
 
 ### UGREEN or another NAS: back up over SSH
 
@@ -123,7 +154,7 @@ Open a [NAS SSH session](#open-a-nas-terminal-when-needed). Create a private bac
 sudo -i
 ```
 
-Paste the **same complete backup script above**, with `BACKUP_DIR` set to that folder. It runs on the NAS and exits the root shell when finished. The original data volume remains attached throughout. Check that the container is running again, save the Compose YAML or installation-task script, and copy the validated archive and configuration to a protected location off the NAS.
+Paste the **same complete backup script above**, with `BACKUP_DIR` set to that folder. It runs on the NAS and exits the root shell when finished. The original data volume remains attached throughout. Set `MODE="regular"` or `MODE="final"` before pasting. Check the resulting container state for that mode, save the configuration and image record, and copy the validated archive to protected off-NAS storage.
 
 To inspect the mounted volume separately, use:
 
@@ -131,55 +162,123 @@ To inspect the mounted volume separately, use:
 sudo docker inspect unifi-sms-app --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}'
 ```
 
-If the SSH connection is lost during backup, reconnect and check `unifi-sms-app`. If it is stopped, run `sudo docker start unifi-sms-app`. Confirm the backup task has finished and the archive is valid before relying on that file.
+If the SSH session drops, reconnect and inspect the container, backup process, task output, and archive. Do not start a second backup while the first is running. In `regular` mode, start the original container if cleanup did not restart it. In `final` mode, keep it stopped, including after a failure. Never start the destination until the backup has finished and validated. To cancel a final transfer, stop the destination first and use the recovery steps above.
 
 Docker's [volume documentation](https://docs.docker.com/engine/storage/volumes/) describes the underlying backup mechanism. Exporting a container image or copying the project folder is not a substitute for this data backup.
 
+## Keep the matching image available
+
+Before an upgrade or migration, retain the exact image that matches the backup. A mutable `latest` tag in saved YAML does not identify that image. Save the backup metadata together with a verified registry digest or a local copy of the image.
+
+- If the recorded registry digest is available, pull that exact reference on the destination **before stopping service**, for example `sudo docker pull docker.io/akinfold/unifi-sms@sha256:REPLACE_WITH_RECORDED_DIGEST`. Confirm it supports the destination architecture. For an offline check below, set `restore_image` to the locally available image ID or full digest reference.
+- To retain an image without relying on registry access, run this on the source in a private backup folder. Replace the ID with **Image ID** from the backup metadata. The archive contains application code, not the `/data` volume.
+
+```sh
+(
+  set -eu
+  umask 077
+  image_id="sha256:REPLACE_WITH_RECORDED_IMAGE_ID"
+  image_archive="unifi-sms-image-$(date +%Y%m%d-%H%M%S)-$$.tar"
+  sudo docker image inspect "$image_id" >/dev/null
+  (set -C; : > "$image_archive")
+  if ! sudo docker image save "$image_id" > "$image_archive"; then
+    rm -f "$image_archive"
+    exit 1
+  fi
+  printf 'Saved image: %s\n' "$image_archive"
+)
+```
+
+Copy it to protected off-NAS storage. On a replacement host, run `sudo docker image load -i IMAGE_ARCHIVE.tar`, then verify the recorded ID with `sudo docker image inspect IMAGE_ID`. A saved image contains one platform. It cannot change AMD64 code into ARM64 code. For a different architecture, obtain the matching release's supported image from the registry and verify its identity. Do not remove the last usable copy of the previous image during image cleanup.
+
 ## Restore or migrate to another NAS
 
-This restores into a **new volume**, leaving the destination's existing data volume intact. Use only a trusted backup you created yourself.
+Restore only a trusted backup, into a **new volume**. Keep the existing volumes and container configuration until recovery is verified. For migration, take a validated `MODE="final"` backup and leave the source stopped. Copy the archive, image metadata, configuration, and required secret-store references to a private destination folder. Prepare the [matching image](#keep-the-matching-image-available) locally first. No temporary empty application needs to run.
 
-1. If migrating, make a final backup on the old host and leave its application stopped. Copy the archive and Compose YAML or Task Scheduler installation script to a private folder on the destination NAS.
-2. Deploy the application on the destination using the appropriate installation guide. Do not configure or trust a device in this temporary empty installation. Stop `unifi-sms-app` before restoring. If the destination already has data, back it up first.
-3. In the NAS SSH session, change into the folder containing the backup. Set `backup_file` to the actual archive filename. Check it before proceeding:
+**A normal container start immediately runs database migrations and the worker.** The worker can import and clear device slots, send SMS, check balance, and deliver pending email and webhooks before you sign in. Restoring an old snapshot can replay deliveries that succeeded after that snapshot. Queued SMS can be sent while less than five minutes old. Expired requests fail, and interrupted `sending` requests become `unknown` without automatic resubmission. Review incomplete sends with recipients and reconcile webhook `event_id` values before enabling real connections. Never retry an uncertain SMS solely because a restored database lacks its result.
 
-```sh
-backup_file="unifi-sms-data-YYYYMMDD-HHMMSS-PID.tar.gz"
-tar -tzf "$backup_file"
-sudo docker stop -t 45 unifi-sms-app
-```
+### Rehearse a restore without the worker
 
-4. Create a new, empty volume and extract the backup. The empty-volume check prevents overwriting an existing volume if the generated name is reused:
+This procedure also prepares a volume for a deliberate production restore. Use a disposable volume for a rehearsal and keep it separate from the volume you will put into service. A rehearsal does not require the production container to stop. Use a separate data volume for every rehearsal.
+
+1. Open a NAS terminal and change into the private folder containing the backup. Paste the complete block after setting `backup_file` and `restore_image`. Use a locally available image that matches the backup. There is no download or normal application entrypoint. A new volume name includes a timestamp and process ID, and the script refuses an existing name.
 
 ```sh
-restore_volume="unifi-sms-restore-$(date +%Y%m%d-%H%M%S)"
-sudo docker volume create "$restore_volume"
-sudo docker run --rm -i --name unifi-sms-restore --user 0:0 \
-  --entrypoint sh \
-  --mount "type=volume,source=$restore_volume,target=/data" \
-  ghcr.io/akinfold/unifi-sms:0.1.6 \
-  -c 'test -z "$(ls -A /data)" || { echo "Restore volume is not empty" >&2; exit 1; }; tar -xzpf - -C /data && chown -R 10001:10001 /data && chmod 700 /data' \
-  < "$backup_file" &&
-printf 'Restored volume: %s\n' "$restore_volume"
+(
+  set -eu
+  backup_file="unifi-sms-data-YYYYMMDD-HHMMSS-PID.tar.gz"
+  restore_image="sha256:REPLACE_WITH_RECORDED_IMAGE_ID"
+  restore_volume="unifi-sms-restore-$(date +%Y%m%d-%H%M%S)-$$"
+  test -s "$backup_file"
+  sudo docker image inspect "$restore_image" >/dev/null
+  sudo docker run --rm -i --pull=never --network none \
+    --name "unifi-sms-restore-list-$$" --entrypoint tar \
+    "$restore_image" -tzf - < "$backup_file" >/dev/null
+  if sudo docker volume inspect "$restore_volume" >/dev/null 2>&1; then
+    echo "Restore volume already exists; choose a new name." >&2
+    exit 1
+  fi
+  sudo docker volume create "$restore_volume" >/dev/null
+  printf 'New restore volume: %s\nRestore image: %s\n' "$restore_volume" "$restore_image"
+  sudo docker run --rm -i --pull=never --network none \
+    --name "unifi-sms-restore-$$" --user 0:0 --entrypoint sh \
+    --mount "type=volume,source=$restore_volume,target=/data,volume-nocopy" \
+    "$restore_image" \
+    -c 'test -z "$(ls -A /data)" || { echo "Restore volume is not empty" >&2; exit 1; }; tar -xzpf - -C /data && chown -R 10001:10001 /data && chmod 700 /data' \
+    < "$backup_file"
+  sudo docker run --rm -i --pull=never --network none \
+    --name "unifi-sms-restore-check-$$" --entrypoint python \
+    --mount "type=volume,source=$restore_volume,target=/data" \
+    "$restore_image" - <<'PYTHON'
+from pathlib import Path
+import sqlite3
+root = Path("/data")
+assert (root / "sms.sqlite3").is_file(), "Database is missing"
+with sqlite3.connect("file:/data/sms.sqlite3?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed"
+    assert db.execute("SELECT count(*) FROM django_migrations").fetchone()[0] > 0, "Migration history is missing"
+print("SQLite integrity and migration history: OK")
+print("Persistent secret file:", "present" if (root / "secret-key").is_file() else "absent; verify the original secret-store override")
+print("SSH trust file:", "present" if (root / "known_hosts").is_file() else "absent; check whether the backup had a configured device")
+PYTHON
+  printf 'Validated restore volume: %s\n' "$restore_volume"
+)
 ```
 
-Proceed only if extraction succeeds. An error means the new volume may be incomplete; keep the application stopped until you resolve it. Do not point it at a failed restore.
+If any command fails, keep the production mount unchanged and do not start an application on the new volume. The printed volume may be incomplete. Retain it for private diagnosis or remove only that exact disposable volume after confirming no container uses it. Do not delete the original volume. The checks use Python and SQLite directly. They read the database without running migrations or starting the worker. They leave imports, deliveries, credentials, and external connectivity untested. Check that the secret file or the original `DJANGO_SECRET_KEY` override is available. Never generate a replacement to recover encrypted credentials.
 
-5. If you installed with Compose, change only the volume's explicit `name` in the NAS project's editor to the printed value, for example:
+2. Optionally inspect the browser interface on a **separate disposable restore** in a test environment with verified isolation from the device, SMTP, webhook destinations, and host services. Block outbound access and any host forwarding before starting. A loopback port mapping alone does not isolate outbound traffic. Skip this optional check if you cannot establish that isolation. Use the matching image and its original secret override when applicable. If the original installation uses `DJANGO_SECRET_KEY`, pass it through a protected environment file with `--env-file /absolute/path/to/private.env` before the image argument. Restrict that file to its owner and never put the secret value in the command or shell history. The command below bypasses the normal entrypoint and starts only the web server.
+
+```sh
+sudo docker run --rm --pull=never --name unifi-sms-restore-ui \
+  --publish 127.0.0.1:18099:8000 \
+  --env DATA_DIR=/data --env ALLOWED_HOSTS=localhost,127.0.0.1 \
+  --mount type=volume,source=REPLACE_WITH_DISPOSABLE_VOLUME,target=/data \
+  --entrypoint gunicorn sha256:REPLACE_WITH_RECORDED_IMAGE_ID \
+  config.wsgi:application --config python:config.gunicorn \
+  --bind 0.0.0.0:8000 --workers 1 --threads 4 --access-logfile /dev/null
+```
+
+Use a trusted workstation's SSH tunnel to port `18099` if the test host is remote. The command does not run migrations or the worker. Sign in, inspect stored messages and settings, and verify decryption without exposing secret values. Keep the session read-only. Sending an SMS, checking a connection, starting recovery, or updating device information can trigger external requests from the web server. Browser device images may contact `static.ui.com`. Use an isolated browser profile or block that host if the rehearsal must make no external requests. Stop the test container afterward. Discard its volume. Do not promote a copy changed during a rehearsal into production.
+
+### Put a restored volume into service
+
+1. Confirm the final source backup completed successfully and its container remains stopped. On an existing destination, save its configuration and take a final backup before replacing its `/data` mount. Record its old volume and image so you can undo the switch. Review pending outbound jobs and delivery destinations as described above. Continue only when you accept resuming them.
+2. For a Compose installation, specify the matching registry digest. For an offline image, give the verified image a local tag with `sudo docker image tag IMAGE_ID unifi-sms:restore-local`, set `image: unifi-sms:restore-local` and `pull_policy: never`, then verify the tag still points to the recorded ID. Declare the restored volume as external so Compose uses the existing volume and fails if the name is wrong. Set `name` to the **Validated restore volume** printed above.
 
 ```yaml
 volumes:
   sms-data:
-    name: unifi-sms-restore-YYYYMMDD-HHMMSS
+    external: true
+    name: unifi-sms-restore-YYYYMMDD-HHMMSS-PID
 ```
 
-Keep the service mount as `sms-data:/data`. Save and redeploy the project through its NAS interface. Redeployment must recreate the container with the new mount; starting the old stopped container alone does not change its volume.
+Keep the service mount `sms-data:/data`, current host port, environment, and secret references. Update the top-level `volumes` section in the saved Compose file, including for generic Docker hosts. Redeploy through the NAS project editor or run `docker compose -f compose.yaml up -d` with your actual filename and any required overrides. Redeployment must recreate the container. Starting the old stopped container does not change its mount. On a new destination, prepare the configuration from its installation guide with these substitutions before its first deployment.
 
-For a Synology Task Scheduler installation, edit the saved installation task instead. Replace `source=unifi-sms_sms-data` in `--mount` with the printed restored volume name. With the application stopped, delete **only** the `unifi-sms-app` container in Container Manager, keeping all volumes, then run the edited task. The new container uses the restored volume. Keep the NAS IP and port from your current installation.
+3. For a Synology Task Scheduler installation, edit the saved task. Set `IMAGE` to the verified digest reference or local image ID. Add `DATA_VOLUME="REPLACE_WITH_VALIDATED_VOLUME"` next to `IMAGE`, substitute the validated volume name, and replace the old mount with `--mount "type=volume,source=$DATA_VOLUME,target=/data"`. Add `docker volume inspect "$DATA_VOLUME" >/dev/null` before `docker run` so a typo stops the task before Docker can create an empty volume. If using a local image ID, replace `docker pull "$IMAGE"` with `docker image inspect "$IMAGE" >/dev/null`. Do not attempt to pull a local ID. Preserve the NAS IP, host port, environment, and secret references. Delete **only** the stopped `unifi-sms-app` container, preserving all volumes, then run the edited task. On a new destination, prepare the task this way before its first run.
+4. Check the actual `/data` mount, image identity, health, existing administrator login, archive, credential decryption, importer, and intended delivery destinations. If the administrator setup wizard appears, stop the container and recheck the selected volume and secret. If the device address changed, verify it through **Settings → Device → Change device connection** before enabling access to that device.
 
-6. Sign in with the restored application administrator. Check existing messages, device details, and the importer. The restored SSH host key and credentials should still work if the destination NAS can reach the same device. If the device address changed, use **Settings → Device → Change device connection** and complete verification again.
-
-Keep the old volume and backup until you have verified the restored archive. Do not run the old and new importers simultaneously. The backup script detects the new mounted volume automatically.
+Keep the source stopped and preserve its old volume, image, and backups until the destination is verified. If the switch fails, stop the destination first. Confirm the source still uses its original image and volume, then start it only if you intend to resume there. Messages imported on the destination after the switch may exist only in its volume. Reconcile them before abandoning that volume. The backup script finds the current mounted volume automatically.
 
 ## Upgrade the image
 
@@ -187,8 +286,8 @@ Choose the procedure for the method you used to install the application. Both pr
 
 ### Synology Task Scheduler installation
 
-1. [Back up the complete data volume](#back-up-the-complete-data-volume). Note the **Data volume** value in the backup output, or use the inspection command in that section.
-2. Open the saved **Install UniFi SMS** task. Keep `IMAGE="docker.io/akinfold/unifi-sms:latest"` (or the GHCR equivalent). If you used a fixed version in an older installation, change its tag to `latest`. Keep the NAS IP, current host port (default **8098**), and existing volume name unchanged.
+1. Read the target release notes. [Keep the current image available](#keep-the-matching-image-available), then take a validated `MODE="final"` [backup](#back-up-the-complete-data-volume). Note the actual volume and image from its output. Keep the source stopped until you upgrade or deliberately cancel.
+2. Open the saved **Install UniFi SMS** task. Keep `IMAGE="docker.io/akinfold/unifi-sms:latest"` (or the GHCR equivalent). If the task used a fixed version, digest, or local image ID, replace it with the full registry reference for `latest` and restore the `docker pull "$IMAGE"` step. Keep the NAS IP, current host port (default **8098**), and existing volume name unchanged.
 3. Before removing the current container, download the current `latest` image. In the NAS SSH session, run `sudo docker pull docker.io/akinfold/unifi-sms:latest`. Alternatively, run `docker pull docker.io/akinfold/unifi-sms:latest` as a separate one-time root task in Task Scheduler. Use the same registry as your installation task. Proceed only after the download succeeds.
 4. In **Container Manager → Container**, stop `unifi-sms-app` and delete **only the container**, keeping all data volumes. Do not delete `unifi-sms_sms-data`. If you restored to another volume, preserve that volume instead.
 5. Run the edited installation task once. Open `http://NAS_IP:8098` (or your configured host port), sign in with the existing administrator, and check the archive and importer. If a new administrator wizard appears, stop and check the `/data` mount before continuing.
@@ -197,34 +296,44 @@ Do not use `docker compose up` to manage a container created by the Task Schedul
 
 ### Synology or UGREEN Compose project
 
-1. Read the [latest release notes](https://github.com/akinfold/unifi-sms/releases/latest), including any migration requirements. Back up the complete data volume first.
-2. In the NAS project editor, keep the image as `ghcr.io/akinfold/unifi-sms:latest` or `docker.io/akinfold/unifi-sms:latest`, with `pull_policy: always`. If you used a fixed version in an older installation, change its tag to `latest`. Keep the current host port, container name, `/data` mount, and volume name. Older UGREEN installations may use host port **8080**; an image upgrade does not require changing it.
+1. Read the [latest release notes](https://github.com/akinfold/unifi-sms/releases/latest), including migration requirements. [Keep the current image available](#keep-the-matching-image-available), then take a validated `MODE="final"` backup and leave the application stopped until deployment.
+2. In the NAS project editor, keep the image as `ghcr.io/akinfold/unifi-sms:latest` or `docker.io/akinfold/unifi-sms:latest`, with `pull_policy: always`. Replace any pinned digest or offline tag and change `pull_policy: never` back to `pull_policy: always` when resuming registry updates. Keep the current host port, container name, `/data` mount, and volume name. Older UGREEN installations may use host port **8080**; an image upgrade does not require changing it.
 3. On Synology, use **Project → Details → YAML Configurations** and deploy the edited configuration. On UGREEN, use **Project → ⋯ → Settings → Compose configuration → Redeploy**. Ensure the new image is pulled and the container is recreated; a simple restart keeps the old image.
 4. Verify the container's image and health, sign in, and check the archive and next device scan.
 
 If you prefer the NAS SSH terminal, change into the folder containing the project's saved Compose file, then run:
 
 ```sh
-sudo docker compose -p unifi-sms -f docker-compose.yml pull
-sudo docker compose -p unifi-sms -f docker-compose.yml up -d
+sudo docker compose -p unifi-sms -f docker-compose.yml pull &&
+sudo docker compose -p unifi-sms -f docker-compose.yml up -d &&
 sudo docker compose -p unifi-sms -f docker-compose.yml ps
 ```
 
 Use the actual filename if it differs. This CLI alternative requires the Compose plugin. If unavailable, use the NAS project interface; do not install a second Docker engine.
 
-`latest` tracks the latest stable release. Each installation or redeployment checks the registry; a running container does not update in the background. Reverting the image alone may not undo database migrations; restore the matching backup if required by that release.
+`latest` tracks the latest stable release. Each installation or redeployment checks the registry. A running container does not update in the background. Reverting the image alone may not undo database migrations. Follow [Roll back to a previous version](#roll-back-to-a-previous-version) to restore the matching image and backup together.
 
 **Do not remove the data volume during an upgrade.** In particular, avoid Synology's project **Clean** action, deletion options that remove volumes, and `docker compose down -v`.
 
+## Roll back to a previous version
+
+Restore the previous image **and its matching pre-upgrade backup**. Starting an older image on a newer database is not a supported rollback procedure. The backup omits later changes. The device may already have cleared newly imported SMS, and a restored queue may repeat a delivery. Preserve the current volume and reconcile those messages and delivery outcomes before switching.
+
+1. Stop the upgraded container and keep any other importer for the same device stopped. Save its configuration. If it can be backed up safely, use `MODE="final"` to retain its current data without restarting it. Otherwise preserve its volume unchanged for recovery.
+2. Locate the validated pre-upgrade archive, its image record, original configuration, and exact original secret or secret-store reference. Verify that the previous image is locally available by its recorded digest or load the saved image. Do not use `latest` to select the previous version.
+3. Follow [Rehearse a restore without the worker](#rehearse-a-restore-without-the-worker) with that matching previous image and a new volume. Do not reuse the failed upgrade's volume or a rehearsal copy changed through the UI.
+4. Follow [Put a restored volume into service](#put-a-restored-volume-into-service) for your Compose project or Synology task. Select the previous image by digest or use the offline image procedure for your installation method. Mount the newly validated volume. Preserve the current host port and required secret references. Only this deliberate start may resume device and delivery access.
+5. Verify the actual image and volume, database readability, existing login, credential decryption, archive, and intended worker activity. Keep both versions' volumes and images until the outcome and any post-backup messages are reconciled. To undo the rollback, stop it first and deliberately restore the saved upgraded configuration and its unchanged volume. Do not run both instances together.
+
 ## Optional HTTPS access
 
-Use HTTPS for browser, REST API, and MCP access over a network. The supplied NAS YAML serves HTTP on a specified LAN interface; it sends passwords, keys, and SMS without transport encryption. Use it only on a private network you control, or reach the loopback binding through an SSH tunnel. Complete administrator setup before granting other clients access.
+Use HTTPS for browser, REST API, and MCP access over a network. The supplied NAS YAML serves HTTP on a specified LAN interface. It sends passwords, keys, and SMS without transport encryption. Use HTTP temporarily on a trusted, isolated LAN. For an [SSH tunnel](install-docker.md#access-from-another-computer), publish the port on loopback first. The default NAS mapping binds to the NAS LAN IP. Complete administrator setup before granting other clients access.
 
-For an HTTPS reverse proxy running on the NAS host:
+For an HTTPS reverse proxy running on the NAS host, apply these settings before first deployment or when converting an existing installation.
 
 1. Choose a hostname such as `sms.example.com`, make it resolve to the NAS for your clients, and obtain a certificate trusted by those clients.
 2. Point the proxy's HTTPS frontend to `http://127.0.0.1:8098` for either NAS, or use the host port you configured. On Synology, reverse-proxy rules are under **Control Panel → Login Portal → Advanced → Reverse Proxy**; see [Synology's Advanced settings](https://kb.synology.com/en-global/DSM/help/DSM/AdminCenter/system_login_portal_advanced). A UGREEN deployment needs an HTTPS proxy you have configured separately; no equivalent built-in proxy is assumed here.
-3. For a Compose installation, change the application's port mapping and environment as shown below. The example uses host port **8098**; substitute your configured port if it differs. Keep container port **8000**. For a Task Scheduler installation, recreate the container with the equivalent `--publish` and `--env` options after backing up its data; keep the same `/data` volume.
+3. For a Compose installation, change the application's port mapping and environment as shown below. The example uses host port **8098**. Substitute your configured port if it differs. Keep container port **8000**. For a Task Scheduler installation, set the equivalent `--publish` and `--env` options in the installation task. If you have an existing container, take a final backup, then recreate the container with the same `/data` volume.
 
 ```yaml
 ports:

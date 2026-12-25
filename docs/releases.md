@@ -2,7 +2,7 @@
 
 The [Publish release images workflow](../.github/workflows/release.yml) builds and validates separate images for **Linux AMD64 and ARM64**, then publishes their combined image index to GHCR and Docker Hub when a GitHub release is published. Draft releases and ordinary pushes do not publish images.
 
-Every release runs CI against the exact tagged commit on native AMD64 and ARM64 runners. Each runner builds its image once, tests first-run setup, verifies an upgrade from the previous stable release, checks the full SMS cycle with simulated LTE Pro and SMTP servers, verifies email forwarding statuses in Chromium, and checks REST API, MCP, and webhooks. A named security regression step also checks authentication, encrypted SMTP credentials, proxy handling, SSH deadlines, and webhook deadlines. A failed check on either platform blocks publication to both registries. The stable `validate` check requires both platform jobs to succeed.
+The current publication workflow runs CI against the exact tagged commit on native AMD64 and ARM64 runners. Each runner builds its image once, tests first-run setup, verifies an upgrade from the previous stable release, checks the full SMS cycle with simulated LTE Pro and SMTP servers, verifies email forwarding statuses in Chromium, and checks REST API, MCP, and webhooks. A named security regression step also checks authentication, encrypted SMTP credentials, proxy handling, SSH deadlines, and webhook deadlines. A failed check on either platform blocks publication to both registries. The stable `validate` check requires both platform jobs to succeed.
 
 After its gates pass, each runner saves the tested image as a Docker archive with its image ID, archive checksum, architecture, and release labels. Actions retains these artifacts for seven days. The publication job downloads both archives from the same workflow run, verifies their checksums and loaded image IDs, and promotes those images without rebuilding. It verifies each pushed manifest's config digest against the tested image ID before combining the platform manifests by immutable digest. Version and commit tags must resolve to the same index in both registries. Registry credentials are available only in the publishing job.
 
@@ -24,11 +24,11 @@ CI runs the candidate image in a disposable container with networking disabled. 
 
 The simulator puts identical received SMS in the same slot number on the SIM and in modem memory. The check runs the worker and verifies the decoded message, sender, received time, two cleanup receipts, verification and deletion of each copy, and a single email delivery. In QMI mode, it also checks the saved WDS counters and NAS signal measurements. When the device receives a delete command, the simulator opens a separate SQLite connection and requires the archived SMS to be committed already. The SMTP server first rejects delivery temporarily: the SMS must remain archived, its slot must be cleared, and a retry must be recorded. The next worker run must deliver the email with the correct SMTP envelope, headers, sender, received time, and Unicode text. A final worker run must leave the archive unchanged and send no duplicate email.
 
-This gate runs in ordinary CI and before every release publication. A failed assertion blocks both registries. It runs on both native Linux AMD64 and ARM64 runners and removes its temporary container and data volume after the run. To run it locally against an existing image:
+This gate runs in ordinary CI and before every release publication. A failed assertion blocks both registries. It runs on both native Linux AMD64 and ARM64 runners and removes its temporary container and data volume after the run. To run it locally against an existing image, use the [development virtual environment](development.md#start-the-web-interface).
 
 ```sh
-python scripts/smoke_sms.py --image unifi-sms:ci --qmi
-python scripts/smoke_sms.py --image unifi-sms:ci
+.venv/bin/python scripts/smoke_sms.py --image unifi-sms:ci --qmi
+.venv/bin/python scripts/smoke_sms.py --image unifi-sms:ci
 ```
 
 ## Email forwarding UI gate
@@ -44,9 +44,9 @@ This check runs in ordinary CI and release validation. A failure blocks publicat
 To run it locally against an existing image, install the browser test dependencies on the host:
 
 ```sh
-python -m pip install -r scripts/requirements-ui.txt
-python -m playwright install --with-deps chromium
-python scripts/smoke_forwarding_ui.py --image unifi-sms:ci
+.venv/bin/python -m pip install -r scripts/requirements-ui.txt
+.venv/bin/python -m playwright install --with-deps chromium
+.venv/bin/python scripts/smoke_forwarding_ui.py --image unifi-sms:ci
 ```
 
 ## Integration gate
@@ -63,7 +63,7 @@ For local commands, see [Validate integrations in the container](development.md#
 
 ## Upgrade gate
 
-CI selects the highest published stable version below the release being validated. For example, rebuilding `v0.1.2` tests an upgrade from `v0.1.1`, even if newer releases exist. A prerelease uses the previous stable version; drafts and prereleases are never upgrade sources. Ordinary branch and pull request CI uses the highest published stable release.
+CI selects the highest published stable version below the release being validated. For example, rebuilding `v0.5.2` tests an upgrade from `v0.5.1`, even if newer releases exist. A prerelease uses the previous stable version. Drafts and prereleases are never upgrade sources. Ordinary branch and pull request CI uses the highest published stable release.
 
 The check pulls that version from GHCR, verifies its source revision against the release tag, and uses the downloaded image by digest. It starts the previous image with a disposable volume, creates an administrator through the setup form, and saves synthetic SMS, trusted device settings, SSH credentials, authenticated SMTP settings, separate REST and MCP keys, and an enabled webhook with a secret header using that image's Django runtime. It then stops the old container and starts the candidate image with the same volume.
 
@@ -73,7 +73,7 @@ Without replacing the saved configuration, the upgraded application's `runworker
 
 The saved REST and MCP keys must authorize SMS CRUD over HTTP, with MCP exercised through the official SDK. Missing, incorrect, cross-service keys, and administrator sessions alone must be rejected. Chromium checks pending, error, and sent statuses and their stored sending times in the inbox and reader, then verifies that disabling forwarding hides the statuses. Finally, the check compares the original administrator, settings, SMS, receipts, and trust files again. A legacy API key hash may be upgraded during authentication; the original key must still work.
 
-The installation and upgrade smoke tests use separate temporary volumes and named containers, remove them after the run, and save browser screenshots and container logs on failure. CI retains these diagnostics for seven days. Fixture connection settings point only to the test container's loopback interface; no real device or SMTP server is contacted. The upgrade check runs on both native Linux AMD64 and ARM64 runners. It skips only when no earlier published stable release exists. A missing image, mismatched revision, download failure, or failed assertion blocks publication.
+The installation and upgrade smoke tests use separate temporary volumes and named containers and remove them after each run. For a failed fresh installation, look for container logs in the CI step output. The upgrade check also saves browser screenshots and container logs when available. CI uploads those diagnostics as a workflow artifact and retains it for seven days. Fixture connection settings point only to the test container's loopback interface. No real device or SMTP server is contacted. The upgrade check runs on both native Linux AMD64 and ARM64 runners. It skips only when no earlier published stable release exists. A missing image, mismatched revision, download failure, or failed assertion blocks publication.
 
 For manual rebuilds of older releases, CI takes the smoke tests and version selector from the workflow commit while building the application from the resolved release commit. The old release does not need to contain the current smoke scripts. Both upgrade images must support REST API, MCP, and webhooks (`0.1.5` or later). The candidate must contain the runtime hash lock and pass every current gate, including the named security regressions; releases that lack these requirements cannot be republished through this workflow.
 
@@ -115,7 +115,7 @@ No additional secret or registry setting is needed. README-only pushes do not ch
 
 ## Update the Docker Hub description
 
-The [Update Docker Hub description workflow](../.github/workflows/dockerhub-description.yml) updates the repository's full description whenever `README.md` or that workflow changes on `main`. It uses the latest README from the default branch and converts relative Markdown links to GitHub URLs.
+The [Update Docker Hub description workflow](../.github/workflows/dockerhub-description.yml) updates the repository's full description whenever `README.md` or that workflow changes on `main`. It checks local links, examples, and NAS Compose snippets before publishing the latest README from the default branch. The publishing step converts relative Markdown links to GitHub URLs. Edit `short-description` in that workflow separately when the feature summary changes.
 
 This workflow uses the Docker Hub settings above and does not build or push images. README-only pushes skip the CI workflow, which includes a Docker build. Pull requests still run CI. Image releases do not update Docker Hub's full description, so rebuilding an older release cannot overwrite it with an older README.
 
@@ -126,12 +126,12 @@ If an update fails, check that `DOCKERHUB_TOKEN` has **Read, Write, Delete** per
 ## Publish a release
 
 1. Merge the release source into the default branch and wait for CI to pass. Update version references in deployment examples and documentation when preparing a new version.
-2. Open **Releases → Draft a new release**, create a tag such as `v0.2.2` at the intended commit, and write the release notes. The commit must include this workflow for automatic publication.
-3. For a preview, use a tag such as `v0.2.2-rc.1` and select **Set as a pre-release**. The suffix and GitHub prerelease setting must agree. Build metadata suffixes such as `+build.1` are not supported as Docker tags.
+2. Open **Releases → Draft a new release**, create a tag such as `v1.2.3` at the intended commit, and write the release notes. The commit must include this workflow for automatic publication.
+3. For a preview, use a tag such as `v1.2.3-rc.1` and select **Set as a pre-release**. The suffix and GitHub prerelease setting must agree. Build metadata suffixes such as `+build.1` are not supported as Docker tags.
 4. Select **Publish release**. Open **Actions → Publish release images** and wait for all jobs to pass.
 5. Check the run summary for image names, source commit, digest, and platforms. The workflow checks that both registries return the same index digest, the tested AMD64 and ARM64 image config digests, and the README description in the image index.
 
-For release `v0.2.2`, the workflow publishes `0.2.2` and `sha-FULL_COMMIT_SHA` to both registries. It updates `latest` only when GitHub identifies that release as the latest stable release. Prereleases receive their full version tag, such as `0.2.2-rc.1`, and never update `latest`. Rebuilding an older release also leaves `latest` unchanged.
+For release `v1.2.3`, the workflow publishes `1.2.3` and `sha-FULL_COMMIT_SHA` to both registries. It updates `latest` only when GitHub identifies that release as the latest stable release. Prereleases receive their full version tag, such as `1.2.3-rc.1`, and never update `latest`. Rebuilding an older release also leaves `latest` unchanged.
 
 Do not move a published release tag. Each retry builds and validates both platforms from the same source commit with its pinned base image and runtime hashes, then publishes only the archives from that run. Use a new version for source, base-image, or dependency changes.
 
@@ -148,8 +148,8 @@ Uploads to separate registries are not atomic. If one upload succeeds and the ot
 The public images are `ghcr.io/akinfold/unifi-sms` and `docker.io/akinfold/unifi-sms`. After a successful publication, replace the example version below with the run summary value. For a fork, also use the image names from that summary:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/akinfold/unifi-sms:0.2.2
-docker buildx imagetools inspect docker.io/akinfold/unifi-sms:0.2.2
+docker buildx imagetools inspect ghcr.io/akinfold/unifi-sms:1.2.3
+docker buildx imagetools inspect docker.io/akinfold/unifi-sms:1.2.3
 ```
 
 Both should list `linux/amd64` and `linux/arm64`. To check anonymous installation, pull each version from a host that is not logged in to either registry. To use Docker Hub with the existing Compose file, replace only the `image:` value with `docker.io/akinfold/unifi-sms:VERSION`; keep the data volume and application settings.
